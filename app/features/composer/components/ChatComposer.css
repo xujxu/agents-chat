@@ -177,11 +177,20 @@
 
 .slashCommandItem {
   align-items: baseline;
+  gap: 14px;
+  padding: 9px 14px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .slashCommandName {
-  min-width: 100px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  flex: 0 0 min(40%, 280px);
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .slashCommandHintInline {
@@ -189,6 +198,14 @@
   font-weight: 400;
   font-style: italic;
   color: var(--muted);
+}
+
+.slashCommandDesc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .slashCommandHint {
@@ -670,6 +687,26 @@
 
   .composerToolbarActions {
     flex: 0 0 auto;
+  }
+
+  .slashCommandItem {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .slashCommandName {
+    flex: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .slashCommandDesc {
+    display: -webkit-box;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
 }
 

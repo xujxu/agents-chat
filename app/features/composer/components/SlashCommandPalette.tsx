@@ -30,6 +30,7 @@ export function SlashCommandPalette({ commands, selectedIndex, onSelect }: Slash
           role="option"
           aria-selected={selectedIndex === idx}
           className={`mentionItem slashCommandItem ${selectedIndex === idx ? 'selected' : ''}`}
+          title={[`/${cmd.name}${cmd.hint ? ` ${cmd.hint}` : ''}`, cmd.description].filter(Boolean).join('\n')}
           onClick={() => onSelect(cmd)}
         >
           <span className="mentionId slashCommandName">
