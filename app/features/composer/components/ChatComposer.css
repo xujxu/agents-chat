@@ -136,15 +136,19 @@
 .mentionItem {
   width: 100%;
   text-align: left;
-  padding: 11px 14px;
+  padding: 9px 14px;
   border-radius: 0;
   border: 0;
   border-bottom: 1px solid var(--border);
   display: flex;
+  align-items: baseline;
   gap: 10px;
   background: var(--panel-strong);
   cursor: pointer;
   color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
   transition: background 120ms ease;
 }
 
@@ -163,7 +167,7 @@
 
 .mentionId {
   color: var(--accent);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .mentionDesc {
@@ -176,12 +180,15 @@
 }
 
 .slashCommandItem {
-  align-items: baseline;
+  gap: 14px;
 }
 
 .slashCommandName {
-  min-width: 100px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  flex: 0 0 min(40%, 280px);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .slashCommandHintInline {
@@ -189,6 +196,14 @@
   font-weight: 400;
   font-style: italic;
   color: var(--muted);
+}
+
+.slashCommandDesc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .slashCommandHint {
@@ -671,11 +686,31 @@
   .composerToolbarActions {
     flex: 0 0 auto;
   }
+
+  .slashCommandItem {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .slashCommandName {
+    flex: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (hover: none) and (pointer: coarse), (max-width: 560px) {
   .composerTextarea {
     /* Keep iOS from zooming the page when the field receives focus. */
     font-size: 16px;
+  }
+
+  /* No hover tooltip on touch, so show the full name and description. */
+  .slashCommandName,
+  .slashCommandDesc {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
