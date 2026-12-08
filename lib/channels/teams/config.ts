@@ -7,6 +7,8 @@ export type TeamsConfig = {
   /** Key Vault (name or URL) holding a pre-minted Bot Framework token, e.g. refreshed by a managed-identity job. */
   tokenVault: string;
   tokenSecretName: string;
+  /** Azure subscription id whose signed-in account reads the vault. Empty: the Azure CLI default account. */
+  tokenVaultSubscription: string;
   /** Tenant users must belong to (channelData.tenant.id). */
   tenantId: string;
   /** Tenant used to acquire outbound Bot Framework tokens: the bot's tenant for single-tenant apps, `botframework.com` for multi-tenant. */
@@ -28,6 +30,7 @@ export function getTeamsConfig(): TeamsConfig | null {
     appSecret,
     tokenVault,
     tokenSecretName: process.env.TEAMS_BOT_TOKEN_SECRET?.trim() || 'teams-bot-token',
+    tokenVaultSubscription: process.env.TEAMS_BOT_TOKEN_VAULT_SUBSCRIPTION?.trim() || '',
     tenantId,
     authTenant: process.env.TEAMS_BOT_AUTH_TENANT?.trim() || tenantId,
     agentId,

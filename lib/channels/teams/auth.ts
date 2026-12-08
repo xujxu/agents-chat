@@ -93,10 +93,24 @@ export function keyVaultBaseUrl(vault: string): string {
   return `https://${vault}.vault.azure.net`;
 }
 
+/**
+ * `az` command for a Key Vault access token. With a subscription, the token comes from the account signed in
+ * to it, so switching the Azure CLI default account (`az account set`) cannot break the bot.
+ */
+export function vaultAccessTokenCommand(subscription: string): string {
+  const base = 'az account get-access-token --resource https://vault.azure.net -o json';
+  if (!subscription) return base;
+  // Interpolated into a shell command, so only a subscription id is accepted.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(subscription)) {
+    throw new Error('invalid_token_vault_subscription');
+  }
+  return `${base} --subscription ${subscription}`;
+}
+
 /** Key Vault access token from the Azure CLI login of the account running this service. */
-async function getVaultAccessToken(): Promise<string> {
+async function getVaultAccessToken(config: TeamsConfig): Promise<string> {
   if (state.vaultAccess && state.vaultAccess.expiresAt - 5 * 60_000 > Date.now()) return state.vaultAccess.value;
-  const { stdout } = await execAsync('az account get-access-token --resource https://vault.azure.net -o json', {
+  const { stdout } = await execAsync(vaultAccessTokenCommand(config.tokenVaultSubscription), {
     timeout: 60_000,
     windowsHide: true,
   }).catch((err: Error) => {
@@ -112,7 +126,7 @@ async function getVaultAccessToken(): Promise<string> {
 /** Read a Bot Framework token that an external job (e.g. managed identity + federated credential) stores in Key Vault. */
 async function fetchTokenFromKeyVault(config: TeamsConfig): Promise<TokenResult> {
   const url = `${keyVaultBaseUrl(config.tokenVault)}/secrets/${encodeURIComponent(config.tokenSecretName)}?api-version=7.4`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${await getVaultAccessToken()}` } });
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${await getVaultAccessToken(config)}` } });
   const data = await res.json().catch(() => ({})) as { value?: string; error?: { code?: string } };
   if (res.status === 401) state.vaultAccess = null;
   if (!res.ok || !data.value) {
