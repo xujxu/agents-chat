@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, type JWTPayload } from 'jose';
-import { verifyInboundToken } from '../lib/channels/teams/auth';
+import { vaultAccessTokenCommand, verifyInboundToken } from '../lib/channels/teams/auth';
 import type { TeamsConfig } from '../lib/channels/teams/config';
 
 const config = { appId: 'bot-app-id' } as TeamsConfig;
@@ -56,4 +56,13 @@ test('binds the token to the activity service URL', async () => {
   await assert.rejects(verify(`Bearer ${await token()}`, 'https://smba.trafficmanager.net/emea/'), /service_url_mismatch/);
   await assert.rejects(verifyInboundToken(`Bearer ${await token()}`, config, undefined, (await keys).jwks), /service_url_mismatch/);
   await assert.rejects(verify(`Bearer ${await token({ claims: { serviceurl: undefined } })}`), /service_url_mismatch/);
+});
+
+test('pins the Key Vault token to the configured subscription, accepting only a subscription id', () => {
+  const base = 'az account get-access-token --resource https://vault.azure.net -o json';
+  assert.equal(vaultAccessTokenCommand(''), base);
+  assert.equal(vaultAccessTokenCommand('0b1f6471-1bf0-4dda-aec3-cb9272f09590'), `${base} --subscription 0b1f6471-1bf0-4dda-aec3-cb9272f09590`);
+  for (const bad of ['My Subscription', '0b1f6471-1bf0-4dda-aec3-cb9272f09590 & calc', '0b1f6471-1bf0-4dda-aec3-cb9272f09590"']) {
+    assert.throws(() => vaultAccessTokenCommand(bad), /invalid_token_vault_subscription/);
+  }
 });

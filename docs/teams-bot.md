@@ -182,6 +182,7 @@ Add these to `.env.local` (`shared/.env.local` for script deployments), then res
 | `TEAMS_BOT_APP_SECRET` | one of | Option A: bot client secret |
 | `TEAMS_BOT_TOKEN_VAULT` | one of | Option B: Key Vault name or URL holding the Bot Framework token |
 | `TEAMS_BOT_TOKEN_SECRET` | no | Option B: secret name. Defaults to `teams-bot-token` |
+| `TEAMS_BOT_TOKEN_VAULT_SUBSCRIPTION` | no | Option B: subscription id whose signed-in `az` account reads the vault. Defaults to the Azure CLI default account; set it so `az account set` cannot break the bot |
 | `TEAMS_TENANT_ID` | yes | Tenant whose users may use the bot |
 | `TEAMS_AGENT_ID` | yes | Agent id that answers Teams messages |
 | `TEAMS_ALLOWED_USERS` | yes | Comma-separated emails/UPNs allowed to use the bot. Empty means **nobody**: the bot ignores everyone |
@@ -444,6 +445,11 @@ $tenant = '<tenant-id>'; $appId = '<bot-app-id>'
 5. **Server.** Set `TEAMS_BOT_TOKEN_VAULT=<key-vault-name>` and run `az login` as the account that
    runs agents-chat. If the service runs as another account (for example a Scheduled Task user),
    sign in as that account. On an Azure VM, run `az login --identity` instead.
+
+   The server uses the Azure CLI default account unless `TEAMS_BOT_TOKEN_VAULT_SUBSCRIPTION` is set.
+   If the same user also signs in to other tenants, set it to a subscription id the vault account can
+   see (`az account show --query id -o tsv`); otherwise `az account set` to another tenant makes Key
+   Vault reject the token (`bot_token_keyvault_failed: 401`) and the bot stops replying.
 
 The server caches the token and re-reads the secret every 10 minutes in the background. It rejects
 tokens issued for another app or already expired. The job refreshes every 30 minutes and each token
