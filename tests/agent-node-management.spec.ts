@@ -378,7 +378,10 @@ test.describe('agent and node management', () => {
     await settingsField(settings, 'Name').fill('Managed Local Updated');
     await settingsField(settings, 'Command').fill('mock-copilot-v2');
     await settingsField(settings, 'Arguments').fill('--acp --verbose');
+    const cwdWarning = settings.getByRole('note').filter({ hasText: 'Existing chats keep using the old folder' });
+    await expect(cwdWarning).toHaveCount(0);
     await settingsField(settings, 'Working Directory').fill('/workspace/updated');
+    await expect(cwdWarning).toBeVisible();
     await settings.getByRole('checkbox', { name: /YOLO mode/ }).check();
     await settings.locator('textarea').fill('TOKEN=updated\nEXTRA=value=with-equals');
 
