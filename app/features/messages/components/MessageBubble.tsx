@@ -13,7 +13,7 @@ import { AgentUserRequestCard } from './AgentUserRequestCard';
 import { MessageContentParts } from './MessageContentParts';
 import { WorkflowSaveButton } from '../../orchestration/components/WorkflowSaveButton';
 import { getStatusDisplayText } from '../messageDisplayHelpers';
-import { formatMessageTime } from '../../chat/chatHelpers';
+import { formatMessageDateTitle, formatMessageTime } from '../../chat/chatHelpers';
 
 function getMessageCopyText(message: ChatMessage): string {
   if (message.parts && message.parts.length > 0) {
@@ -104,7 +104,7 @@ export const MessageBubble = memo(function MessageBubble({
           </span>
           {message.round ? <span className="messageMetaTag">Round {message.round}</span> : null}
           {message.relation ? <span className="messageMetaTag">{message.relation}</span> : null}
-          <span suppressHydrationWarning>{mounted ? formatMessageTime(message.ts) : ''}</span>
+          <span suppressHydrationWarning title={mounted ? formatMessageDateTitle(message.ts) : undefined}>{mounted ? formatMessageTime(message.ts) : ''}</span>
         </div>
       )}
       {message.pending && !message.content && !(message.parts && message.parts.length > 0) && !message.userRequest ? (
