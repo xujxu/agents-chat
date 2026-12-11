@@ -38,13 +38,28 @@ export function replaceChatHistoryEntry(history: ChatHistoryEntry[], entry: Chat
   return normalizeChatHistory([...history.filter(chat => chat.id !== entry.id), { ...entry, ...(agentId ? { agentId } : {}) }]);
 }
 
-export function formatMessageTime(ts: number) {
+/** "Dec 11, 10:14:49"; the year is added for messages from another year. */
+export function formatMessageTime(ts: number, now: number = Date.now()) {
   if (!ts) return '';
+  const date = new Date(ts);
   return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() !== new Date(now).getFullYear() ? { year: 'numeric' as const } : {}),
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false,
+    hourCycle: 'h23',
+  }).format(date);
+}
+
+/** Full local date and time for the timestamp tooltip, e.g. "Thursday, December 11, 2026 at 10:14:49". */
+export function formatMessageDateTitle(ts: number) {
+  if (!ts) return '';
+  return new Intl.DateTimeFormat('en-US', {
+    dateStyle: 'full',
+    timeStyle: 'medium',
+    hourCycle: 'h23',
   }).format(new Date(ts));
 }
 
