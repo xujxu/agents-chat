@@ -107,6 +107,11 @@ export function AgentsPanel({
   const hasOpenAgentForm = showAddAgent || showAddRemoteAgent || showAgentSettings;
   const hideMobileSidebarForForm = mobileModal && hasOpenAgentForm;
   const settingsDialogName = `${agents.find((agent) => agent.id === settingsAgentId)?.name || settingsAgentConfig?.name || 'Agent'} settings`;
+  const savedSettingsCwd = agents.find((agent) => agent.id === settingsAgentId)?.cwd;
+  // Existing chats resume saved agent sessions, which keep the folder they started in.
+  const cwdChangeWarning = settingsAgentConfig && savedSettingsCwd !== undefined && (settingsAgentConfig.cwd || '').trim() !== savedSettingsCwd.trim()
+    ? <span className="fieldHint" role="note">⚠️ Existing chats keep using the old folder. Start a new chat to use the new one.</span>
+    : null;
 
   useEffect(() => {
     if (!hideMobileSidebarForForm) return;
@@ -288,6 +293,7 @@ export function AgentsPanel({
                 <label>
                   <span>Working Directory (on the remote node)</span>
                   <input value={settingsAgentConfig.cwd} onChange={(e) => setSettingsAgentConfig((c) => c ? { ...c, cwd: e.target.value } : c)} />
+                  {cwdChangeWarning}
                 </label>
               </>
             ) : (
@@ -305,6 +311,7 @@ export function AgentsPanel({
                 <label>
                   <span>Working Directory</span>
                   <input value={settingsAgentConfig.cwd} onChange={(e) => setSettingsAgentConfig((c) => c ? { ...c, cwd: e.target.value } : c)} />
+                  {cwdChangeWarning}
                 </label>
                 <label className="checkboxLabel">
                   <input type="checkbox" checked={settingsAgentConfig.yolo} onChange={(e) => setSettingsAgentConfig((c) => c ? { ...c, yolo: e.target.checked } : c)} />
