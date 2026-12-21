@@ -374,10 +374,8 @@ export function AgentsPanel({
                   {isAdmin && settingsAgentId && <AgentShareLink agentId={settingsAgentId} />}
                   {isAdmin && <div className="agentAccessGrantRow">
                     <input
-                      value={newAccessEmail}
-                      onChange={(e) => setNewAccessEmail(e.target.value)}
-                      placeholder="user@email.com, another@email.com"
-                      aria-label="Emails to grant access"
+                      value={newAccessEmail} onChange={(e) => setNewAccessEmail(e.target.value)}
+                      placeholder="user@email.com, another@email.com" aria-label="Emails to grant access"
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void addAccess(); } }}
                     />
                     <button className="modalButton" onClick={() => void addAccess()} disabled={agentSettingsLoading || agentAccessLoading || !newAccessEmail.trim()}>Grant</button>

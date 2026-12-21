@@ -2179,10 +2179,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: false, error: 'permission_denied' }, { status: 403 });
       }
       const { emails, invalid } = parseAccessEmails(typeof body?.email === 'string' ? body.email : '');
-      if (invalid.length) return NextResponse.json({ ok: false, error: 'invalid_email', invalid }, { status: 400 });
-      if (!emails.length) return NextResponse.json({ ok: false, error: 'missing_email' }, { status: 400 });
-      const grantedBy = getUserEmail(authToken);
-      for (const email of emails) configStore.addAgentAccess(agentId, email, grantedBy);
+      if (invalid.length || !emails.length) return NextResponse.json(invalid.length ? { ok: false, error: 'invalid_email', invalid } : { ok: false, error: 'missing_email' }, { status: 400 });
+      for (const email of emails) configStore.addAgentAccess(agentId, email, getUserEmail(authToken));
       return NextResponse.json({ ok: true, emails });
     }
 
