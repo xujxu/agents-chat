@@ -175,6 +175,7 @@ test('agent sharing: invites, share links and expiry', async (t) => {
     assert.deepEqual([bad.status, bad.data.error, bad.data.invalid], [400, 'invalid_email', ['two']]);
     assert.deepEqual(granted(), [], 'nothing is granted when any entry is invalid');
     assert.equal((await grant(' , ; ')).data.error, 'missing_email');
+    assert.equal((await grant(`${'a'.repeat(250)}@outside.com`)).data.error, 'invalid_email', 'emails over 254 characters are rejected');
 
     const ok = await grant('One@Outside.com,two@outside.com; three@outside.com\nONE@outside.com');
     assert.deepEqual([ok.status, ok.data.emails], [200, ['one@outside.com', 'two@outside.com', 'three@outside.com']]);
