@@ -16,7 +16,7 @@ import {
   appendMessageToChat,
 } from '@/lib/chatStore';
 import { addFollowup, combineFollowups, countFollowupsByChat, hasFollowups, listFollowups, removeFollowup, restoreFollowups, takeFollowups, updateFollowup, type Followup } from '@/lib/followupQueue';
-import { isAdminToken, getUserEmail, canModify, canTalkTo, getAuthToken } from '@/lib/auth';
+import { isAdminToken, getUserEmail, canModify, canTalkTo, getAuthToken, parseAccessEmails } from '@/lib/auth';
 import { canUseAgent, getUserRole } from '@/lib/rbac';
 import * as configStore from '@/lib/configStore';
 import { pruneGitHubBindings } from '@/lib/githubIdentity';
@@ -2178,10 +2178,12 @@ export async function POST(req: NextRequest) {
       if (userRole !== 'admin') {
         return NextResponse.json({ ok: false, error: 'permission_denied' }, { status: 403 });
       }
-      const email = (body?.email as string || '').trim().toLowerCase();
-      if (!email) return NextResponse.json({ ok: false, error: 'missing_email' }, { status: 400 });
-      configStore.addAgentAccess(agentId, email, getUserEmail(authToken));
-      return NextResponse.json({ ok: true });
+      const { emails, invalid } = parseAccessEmails(typeof body?.email === 'string' ? body.email : '');
+      if (invalid.length) return NextResponse.json({ ok: false, error: 'invalid_email', invalid }, { status: 400 });
+      if (!emails.length) return NextResponse.json({ ok: false, error: 'missing_email' }, { status: 400 });
+      const grantedBy = getUserEmail(authToken);
+      for (const email of emails) configStore.addAgentAccess(agentId, email, grantedBy);
+      return NextResponse.json({ ok: true, emails });
     }
 
     if (action === 'remove-agent-access') {

@@ -158,6 +158,29 @@ test('agent sharing: invites, share links and expiry', async (t) => {
     assert.equal((await post({ action: 'list-agent-access' })).status, 200, 'owners can still see who has access');
   });
 
+  await t.test('admins can grant several emails at once, and a bad entry grants nothing', async () => {
+    const acp = await import('../app/api/acp/route');
+    const cookie = await encode({ token: { email: 'admin@contoso.com', sub: 'admin@contoso.com', provider: 'azure-ad' }, secret: process.env.NEXTAUTH_SECRET! });
+    const grant = async (email: string) => {
+      const res = await acp.POST(new NextRequest('http://localhost/api/acp', {
+        method: 'POST',
+        headers: { cookie: `next-auth.session-token=${cookie}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add-agent-access', agentId: 'bobs', email }),
+      }));
+      return { status: res.status, data: await res.json() };
+    };
+    const granted = () => configStore.getAgentAccessList('bobs').map((entry) => entry.email).sort();
+
+    const bad = await grant('one@outside.com, two@outside.com,two');
+    assert.deepEqual([bad.status, bad.data.error, bad.data.invalid], [400, 'invalid_email', ['two']]);
+    assert.deepEqual(granted(), [], 'nothing is granted when any entry is invalid');
+    assert.equal((await grant(' , ; ')).data.error, 'missing_email');
+
+    const ok = await grant('One@Outside.com,two@outside.com; three@outside.com\nONE@outside.com');
+    assert.deepEqual([ok.status, ok.data.emails], [200, ['one@outside.com', 'two@outside.com', 'three@outside.com']]);
+    assert.deepEqual(granted(), ['one@outside.com', 'three@outside.com', 'two@outside.com']);
+  });
+
   await t.test('the accepted agent is the web default only for that person and only while usable', async () => {
     const acp = await import('../app/api/acp/route');
     const { getDefaultAgentId } = await import('../app/features/chat/chatHelpers');

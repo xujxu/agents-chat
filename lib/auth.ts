@@ -12,6 +12,16 @@ export function parseEmailList(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
+const ACCESS_EMAIL_RE = /^[^\s@,;<>()"]+@[^\s@,;<>()"]+\.[^\s@,;<>()".]+$/;
+
+/** Splits an admin's grant input ("a@x.com, b@y.com; c@z.com") into unique emails and the entries that aren't emails. */
+export function parseAccessEmails(value: string | undefined): { emails: string[]; invalid: string[] } {
+  const entries = (value || '').split(/[,;\s]+/).map((entry) => entry.trim().toLowerCase()).filter(Boolean);
+  const emails = [...new Set(entries.filter((entry) => ACCESS_EMAIL_RE.test(entry)))];
+  const invalid = entries.filter((entry) => !ACCESS_EMAIL_RE.test(entry));
+  return { emails, invalid };
+}
+
 export function getGitHubAllowedEmails(
   githubAllowedEmails: string | undefined,
   adminEmails: string | undefined,

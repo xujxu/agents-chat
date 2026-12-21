@@ -176,6 +176,11 @@ async function installIsolatedBackend(page: Page) {
       return;
     }
     if (body.action === 'add-agent-access' && agentId) {
+      const invalid = String(body.email).split(/[,;\s]+/).filter((entry) => entry && !entry.includes('@'));
+      if (invalid.length) {
+        await route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'invalid_email', invalid }) });
+        return;
+      }
       const current = access.get(agentId) || [];
       access.set(agentId, [
         ...current.filter((entry) => entry.email !== body.email),
@@ -357,7 +362,7 @@ test.describe('agent and node management', () => {
       const fieldLabel = modal.querySelector('label > span');
       const fieldValue = modal.querySelector('label > input');
       const environmentValue = modal.querySelector('textarea');
-      const accessValue = modal.querySelector('input[placeholder="user@email.com"]');
+      const accessValue = modal.querySelector('input[aria-label="Emails to grant access"]');
       const title = modal.querySelector('h2');
       return {
         label: fieldLabel ? getComputedStyle(fieldLabel).fontSize : '',
@@ -431,8 +436,13 @@ test.describe('agent and node management', () => {
     await turnOff.click();
     await expect(settings.getByRole('button', { name: 'Create share link' })).toBeVisible();
 
+    await expect(settings.getByText('Separate multiple emails with commas.', { exact: false })).toBeVisible();
+    await settings.getByPlaceholder('user@email.com').fill('reader@example.com, not-an-email');
+    await settings.getByRole('button', { name: 'Grant' }).click();
+    await expect(settings.getByRole('alert')).toHaveText('Not a valid email: not-an-email. Nothing was granted.');
     await settings.getByPlaceholder('user@email.com').fill('reader@example.com');
     await settings.getByRole('button', { name: 'Grant' }).click();
+    await expect(settings.getByRole('alert')).toHaveCount(0);
     const accessEmail = settings.getByText('reader@example.com', { exact: true });
     await expect(accessEmail).toBeVisible();
     const accessLayout = await settings.evaluate((modal) => {

@@ -233,6 +233,9 @@ export function useAgentPanelState({
     setAgentAccessLoading(true);
     try {
       const updateData = await acp({ action: 'add-agent-access', agentId: settingsAgentId, email: newAccessEmail.trim() });
+      if (updateData?.error === 'invalid_email' && Array.isArray(updateData.invalid)) {
+        throw new Error(`Not a valid email: ${updateData.invalid.join(', ')}. Nothing was granted.`);
+      }
       requireSuccessfulMutation(updateData, 'Failed to update agent access');
       const accessData = await acp({ action: 'list-agent-access', agentId: settingsAgentId });
       requireSuccessfulMutation(accessData, 'Failed to update agent access');
