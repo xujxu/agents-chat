@@ -366,7 +366,7 @@ export function AgentsPanel({
               <h3>🔐 Access Control</h3>
               <label className="checkboxLabel">
                 <input type="checkbox" checked={!!settingsAgentConfig.public} onChange={(e) => setSettingsAgentConfig((c) => c ? { ...c, public: e.target.checked } : c)} />
-                <span>Public (anyone can talk to this agent)</span>
+                <span>Public (all members and admins can talk to this agent)</span>
               </label>
               {!settingsAgentConfig.public && (
                 <>
@@ -374,13 +374,13 @@ export function AgentsPanel({
                   {isAdmin && settingsAgentId && <AgentShareLink agentId={settingsAgentId} />}
                   {isAdmin && <div className="agentAccessGrantRow">
                     <input
-                      value={newAccessEmail}
-                      onChange={(e) => setNewAccessEmail(e.target.value)}
-                      placeholder="user@email.com"
+                      value={newAccessEmail} onChange={(e) => setNewAccessEmail(e.target.value)}
+                      placeholder="user@email.com, another@email.com" aria-label="Emails to grant access"
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void addAccess(); } }}
                     />
                     <button className="modalButton" onClick={() => void addAccess()} disabled={agentSettingsLoading || agentAccessLoading || !newAccessEmail.trim()}>Grant</button>
                   </div>}
+                  {isAdmin && <span className="fieldHint agentAccessGrantHint">Separate multiple emails with commas.</span>}
                   {agentAccessList.length > 0 ? (
                     <div className="agentAccessList">
                       {(agentAccessList as AccessEntry[]).map((entry) => (

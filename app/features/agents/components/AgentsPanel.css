@@ -180,6 +180,9 @@
 .chatPageRoot .agentShareLink {
   margin: 0 0 12px;
 }
+.chatPageRoot .agentAccessGrantRow + .agentAccessGrantHint {
+  margin: -4px 0 10px;
+}
 .chatPageRoot .agentShareLink input {
   --modal-field-font-family: var(--font-mono);
 }
