@@ -17,6 +17,9 @@ const nextConfig: NextConfig = {
       './node_modules/process-warning/package.json',
       './node_modules/date-fns/**/*.cjs',
       './node_modules/date-fns/package.json',
+      // pino/lib/transport-stream.js (run in the worker) requires the top-level real-require.
+      './node_modules/real-require/**/*.js',
+      './node_modules/real-require/package.json',
     ],
   },
   allowedDevOrigins: [

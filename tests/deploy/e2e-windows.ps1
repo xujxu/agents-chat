@@ -75,6 +75,22 @@ if ($t.Actions[0].WorkingDirectory -ne "$Root\current") { Fail "task not re-poin
 if (-not (Get-ChildItem "$Root\backups\migration-*\$Task.xml")) { Fail 'old task not backed up' }
 node "$Src\tests\deploy\check-release-links.mjs" "$Root\current" "$Root\shared"
 if ($LASTEXITCODE -ne 0) { Fail 'release links into the build folder' }
+node "$Src\tests\deploy\check-release-logger.mjs" "$Root\current"
+if ($LASTEXITCODE -ne 0) { Fail 'file logging is broken in the release (a pino transport dependency is missing)' }
+$repeat = @($t.Triggers | Where-Object { $_.Repetition.Interval -eq 'PT5M' })
+if ($repeat.Count -ne 1) { Fail 'the 5-minute recovery trigger is missing' }
+
+Step '1b. a killed watchdog comes back through the recovery trigger'
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object { $_.CommandLine -match 'service-watchdog\.ps1' } |
+    ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ } |
+    ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+Start-Sleep 5
+if ((Version) -ne 'down') { Fail 'app still up after killing the watchdog tree' }
+Wait-Version $C.BASE 600
 
 Step '2. upgrade (reusing dependencies)'
 Invoke-Script update 0 @{ Revision = $C.V2; NoInstall = $true }
