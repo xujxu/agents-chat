@@ -7,7 +7,8 @@ of it waiting for the first build.
 When you are done:
 
 - the app runs at `http://localhost:3000` and restarts automatically if it exits,
-- it starts again when you sign in to Windows,
+- it starts again when you sign in to Windows or reconnect to your session, and
+  comes back within 5 minutes if its processes are killed while you are signed in,
 - later updates are one command and roll back automatically if they fail.
 
 The examples use these folders; you can choose others:
@@ -96,7 +97,8 @@ What happens:
    `npm run build`. This is the slow part (5–10 minutes the first time).
 3. It copies the build into `C:\agents-chat\releases\<commit>-<time>\`, points
    `C:\agents-chat\current` at it and registers the Scheduled Task
-   **Agents-Chat-Startup**, which runs as your account when you sign in.
+   **Agents-Chat-Startup**, which runs as your account when you sign in or
+   reconnect, and every 5 minutes restarts the app if it is not running.
 4. It starts the task and waits up to 2 minutes for `http://localhost:3000/api/health`.
 
 On success it prints the installed release and exits with code 0.
@@ -198,6 +200,11 @@ only keeps the deploy scripts themselves current. If an update fails its health
 check, the previous version and its chat data are put back automatically. See
 [Updating on Windows](update-windows.md) for all update and rollback options.
 
+While the task is enabled it restarts the app within 5 minutes of it stopping. To
+keep the app stopped (for example to run it by hand on the same port), first run
+`Disable-ScheduledTask -TaskName Agents-Chat-Startup`, then stop its processes;
+`restart.ps1` enables the task again.
+
 ## Optional: sign in with GitHub
 
 1. Open <https://github.com/settings/developers> → **OAuth Apps** → **New OAuth App**.
@@ -248,7 +255,8 @@ Start-ScheduledTask -TaskName Agents-Chat-Startup
 | `Preflight failed: .env.local not found` | Create `C:\agents-chat\shared\.env.local` (step 3). |
 | `Preflight failed: A service/task with this name already exists` | An older Agents-Chat task exists. Migrate it with `-ImportFrom <old checkout>` instead, or remove it with `Unregister-ScheduledTask Agents-Chat-Startup`. |
 | `Health check ... did not pass` | Read `C:\agents-chat\shared\logs\service-watchdog.log` and `start-service-child*.log`. A missing `NEXTAUTH_SECRET` or a port already in use (`Get-NetTCPConnection -LocalPort 3000`) are common causes. |
-| The app stops when you sign out | Expected with the default task; see *Run without signing in*. |
+| The app stops when you sign out | Expected with the default task: signing out closes it. When you leave a remote session, close the window (disconnect) instead of signing out. If a sign-out is cancelled (for example by an app with unsaved work), the session stays signed in and the task restarts the app within 5 minutes. To keep it running while signed out, see *Run without signing in*. |
+| An install from before December 2026 does not come back after a reconnect | Older installs only start at sign-in. Re-register the task once from an elevated PowerShell, passing the `-Tunnel`, `-Port`, `-LogonType` and `-TriggerType` it was installed with (the running app is not interrupted): `C:\agents-chat\current\scripts\install-scheduled-task.ps1 -ProjectDir C:\agents-chat\current -Tunnel DevTunnel -Port 3000` |
 | Agent fails to start | Use the full path to the agent executable and make sure it is signed in as the task's user. |
 
 To uninstall: `.\scripts\deploy.ps1 -ProjectDir C:\agents-chat -RemoveTask`, then

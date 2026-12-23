@@ -86,8 +86,8 @@ grep -q "^User=root" /etc/systemd/system/agents-chat.service || fail "unit User 
 grep -q "^WorkingDirectory=$ROOT/current" /etc/systemd/system/agents-chat.service || fail "unit not re-pointed"
 ls "$ROOT"/backups/migration-*/agents-chat.service >/dev/null || fail "old unit not backed up"
 node tests/deploy/check-release-links.mjs "$ROOT/current" "$ROOT/shared" || fail "release links into the build folder"
-(cd "$ROOT/current" && node -e 'require("pino-roll")') || fail "pino-roll cannot be loaded from the release"
-if journalctl -u agents-chat --since "@$(stat -c %Y "$T/migrated-at")" --no-pager | grep -q "failed to initialize transports"; then
+node tests/deploy/check-release-logger.mjs "$ROOT/current" || fail "file logging is broken in the release (a pino transport dependency is missing)"
+if journalctl -u agents-chat --since "@$(stat -c %Y "$T/migrated-at")" --no-pager | grep -Eq "failed to initialize transports|log transport failed"; then
   fail "logger fell back to stdout (a pino transport is missing from the release)"
 fi
 

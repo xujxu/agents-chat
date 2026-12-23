@@ -40,10 +40,21 @@ $Action = New-ScheduledTaskAction `
     -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$WatchdogScript`" -Tunnel $Tunnel -Port $Port" `
     -WorkingDirectory $ProjectDir
 
-$Trigger = if ($TriggerType -eq 'AtStartup') {
+# The primary trigger must stay first: deploy reads Triggers[0] to keep AtLogOn vs AtStartup.
+$Trigger = @(if ($TriggerType -eq 'AtStartup') {
     New-ScheduledTaskTrigger -AtStartup
 } else {
     New-ScheduledTaskTrigger -AtLogOn -User $UserId
+})
+# If a sign-out (or anything else) kills the watchdog tree, bring it back without waiting for the
+# next sign-in. MultipleInstances IgnoreNew makes these no-ops while the watchdog is running, and
+# deploy/restart disable the task while stopping it, so these never undo a deliberate stop.
+$Trigger += New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+if ($LogonType -eq 'Interactive') {
+    $SessionTriggerClass = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskSessionStateChangeTrigger'
+    foreach ($StateChange in 1, 3, 8) { # ConsoleConnect, RemoteConnect, SessionUnlock
+        $Trigger += New-CimInstance -CimClass $SessionTriggerClass -ClientOnly -Property @{ StateChange = $StateChange; UserId = $UserId }
+    }
 }
 
 # Interactive runs on demand without storing a password when the user is logged in.
