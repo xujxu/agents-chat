@@ -80,17 +80,43 @@ if ($LASTEXITCODE -ne 0) { Fail 'file logging is broken in the release (a pino t
 $repeat = @($t.Triggers | Where-Object { $_.Repetition.Interval -eq 'PT5M' })
 if ($repeat.Count -ne 1) { Fail 'the 5-minute recovery trigger is missing' }
 
-Step '1b. a killed watchdog comes back through the recovery trigger'
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-    Where-Object { $_.CommandLine -match 'service-watchdog\.ps1' } |
-    ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
-Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ } |
-    ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
-Start-Sleep 5
-if ((Version) -ne 'down') { Fail 'app still up after killing the watchdog tree' }
+function Watchdogs {
+    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+        Where-Object { $_.CommandLine -match 'service-watchdog\.ps1' } |
+        ForEach-Object { $_.ProcessId })
+}
+function Stop-Service-Tree {
+    Watchdogs | ForEach-Object { & taskkill.exe /T /F /PID $_ 2>&1 | Out-Null }
+    Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+    Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ } |
+        ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+    Start-Sleep 5
+    if ((Version) -ne 'down') { Fail 'app still up after killing the watchdog tree' }
+}
+
+Step '1b. the recovery trigger leaves a disabled task alone, and revives an enabled one'
+# Deploy and restart.ps1 rely on Disable-ScheduledTask so the 5-minute trigger cannot undo a stop.
+Disable-ScheduledTask -TaskName $Task | Out-Null
+Stop-Service-Tree
+Start-Sleep 330
+if ((Version) -ne 'down' -or (Watchdogs).Count -ne 0) { Fail 'the recovery trigger started a disabled task' }
+Enable-ScheduledTask -TaskName $Task | Out-Null
 Wait-Version $C.BASE 600
+Start-Sleep 10
+if ((Watchdogs).Count -ne 1) { Fail "expected one watchdog after recovery, found $((Watchdogs).Count)" }
+
+Step '1c. Interactive installs also restart on session connect and unlock'
+$check = 'Agents-Chat-TriggerCheck'
+& "$Root\current\scripts\install-scheduled-task.ps1" -TaskName $check -ProjectDir "$Root\current" -LogonType Interactive -Tunnel None -Port 3999 | Out-Null
+Disable-ScheduledTask -TaskName $check | Out-Null
+$got = (Get-ScheduledTask -TaskName $check).Triggers | ForEach-Object {
+    "$($_.CimClass.CimClassName -replace '^MSFT_Task|Trigger$', '')$($_.StateChange)$($_.Repetition.Interval)"
+}
+Unregister-ScheduledTask -TaskName $check -Confirm:$false
+if (($got -join ',') -ne 'Logon,TimePT5M,SessionStateChange1,SessionStateChange3,SessionStateChange8') {
+    Fail "unexpected Interactive triggers: $($got -join ',')"
+}
 
 Step '2. upgrade (reusing dependencies)'
 Invoke-Script update 0 @{ Revision = $C.V2; NoInstall = $true }
@@ -111,11 +137,6 @@ if ((Marker has "$Root\shared\.data\chats.db" m1) -ne 0) { Fail 'marker m1 missi
 if ((Marker has "$Root\shared\.data\chats.db" m2) -eq 0) { Fail 'marker m2 should be gone after restore' }
 
 Step '6. restart.ps1 replaces the watchdog and the app comes back'
-function Watchdogs {
-    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.CommandLine -match 'service-watchdog\.ps1' } |
-        ForEach-Object { $_.ProcessId })
-}
 $before = Watchdogs
 if (-not $before) { Fail 'no watchdog running before restart' }
 & "$Src\scripts\restart.ps1" -WaitSeconds 180

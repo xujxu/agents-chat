@@ -200,6 +200,11 @@ only keeps the deploy scripts themselves current. If an update fails its health
 check, the previous version and its chat data are put back automatically. See
 [Updating on Windows](update-windows.md) for all update and rollback options.
 
+While the task is enabled it restarts the app within 5 minutes of it stopping. To
+keep the app stopped (for example to run it by hand on the same port), first run
+`Disable-ScheduledTask -TaskName Agents-Chat-Startup`, then stop its processes;
+`restart.ps1` enables the task again.
+
 ## Optional: sign in with GitHub
 
 1. Open <https://github.com/settings/developers> → **OAuth Apps** → **New OAuth App**.
