@@ -211,12 +211,28 @@ function fixOwner(...dirs) {
   if (user && user !== 'root') run('chown', ['-R', `${user}:`, P.shared, ...dirs], { step: 'data' });
 }
 
+// Automatic failover (scripts/failover): the standby server keeps the app stopped, so there is nothing to check.
+function failoverStandby(since) {
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(P.root, 'failover', 'agent-state.json'), 'utf8'));
+    if (s.decision !== 'standby' || !(Date.parse(s.updatedAt) >= since)) return null;
+    return s.holder && s.holder !== s.host ? `${s.holder} holds the failover lease` : 'it is not serving';
+  } catch {
+    return null;
+  }
+}
+
 async function startAndCheck(id) {
+  const startedAt = Date.now();
   svc.start();
   state = updatePending(state, { step: 'health' });
   save();
   if (waitSeconds === 0) return false;
-  const health = await waitHealthy(port(), waitSeconds);
+  const health = await waitHealthy(port(), waitSeconds, { standby: () => failoverStandby(startedAt) });
+  if (health.standby) {
+    log(`Not checking health: this server is the failover standby (${health.standby}). The app starts here if it takes over.`);
+    return false;
+  }
   const expected = fs.readFileSync(path.join(P.releases, id, 'REVISION'), 'utf8').trim();
   if (health.version !== expected) {
     throw new DeployError(`Health reported version ${health.version}, expected ${expected}.`, 1, 'health');
@@ -252,7 +268,7 @@ async function switchTo(op, to, { restoreData } = {}) {
     replaceLink(P.current, path.join(P.releases, to));
     const verified = await startAndCheck(to);
     finish(verified);
-    return result('succeeded', verified ? `Now running ${to}.` : `Now running ${to} (not verified: -NoWait).`);
+    return result('succeeded', verified ? `Now running ${to}.` : `Now running ${to} (not verified${waitSeconds === 0 ? ': -NoWait' : ''}).`);
   } catch (err) {
     return rollBack(err);
   }
@@ -292,7 +308,8 @@ async function undo(outcome, err) {
     if (plan.start) {
       svc.start();
       if (plan.relinkTo) {
-        await waitHealthy(port(), Math.max(waitSeconds, 120));
+        const startedAt = Date.now();
+        await waitHealthy(port(), Math.max(waitSeconds, 120), { standby: () => failoverStandby(startedAt) });
         notes.push(`Restored ${plan.relinkTo}.`);
       } else {
         notes.push('Restored the previous service definition and started it.');

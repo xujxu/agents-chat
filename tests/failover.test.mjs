@@ -8,13 +8,16 @@ import path from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { createBlobStore } from '../scripts/failover/blob.mjs';
+import { ConflictError, createBlobStore } from '../scripts/failover/blob.mjs';
 import { ConfigError, loadConfig, parseEnvFile, resolvePaths } from '../scripts/failover/config.mjs';
-import { GuardError, listSnapshots, pruneSnapshots, restoreSnapshot, takeSnapshot } from '../scripts/failover/snapshots.mjs';
+import { claimLease, createAgent, readLease, writeLease } from '../scripts/failover/lease.mjs';
+import { GuardError, listSnapshots, pruneSnapshots, restoreSnapshot, snapshotId, takeSnapshot } from '../scripts/failover/snapshots.mjs';
 
-// A small stand-in for Azure Blob Storage: PUT/GET/DELETE blobs and a paged List Blobs.
+// A small stand-in for Azure Blob Storage: PUT/GET/DELETE blobs (with ETags and conditional PUT) and a paged List Blobs.
 function fakeBlobService({ pageSize = 1000 } = {}) {
   const blobs = new Map();
+  const etags = new Map();
+  let version = 0;
   const state = { blobs, failNext: 0, requests: [] };
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -48,11 +51,21 @@ function fakeBlobService({ pageSize = 1000 } = {}) {
         res.writeHead(400).end('<Error><Code>Md5Mismatch</Code></Error>');
         return;
       }
+      if (req.headers['if-none-match'] === '*' && blobs.has(name)) {
+        res.writeHead(409).end('<Error><Code>BlobAlreadyExists</Code></Error>');
+        return;
+      }
+      if (req.headers['if-match'] && (!blobs.has(name) || req.headers['if-match'] !== etags.get(name))) {
+        res.writeHead(412).end('<Error><Code>ConditionNotMet</Code></Error>');
+        return;
+      }
       blobs.set(name, body);
-      res.writeHead(201).end();
+      etags.set(name, `"0x${++version}"`);
+      res.writeHead(201, { ETag: etags.get(name) }).end();
     } else if (req.method === 'GET') {
       if (!blobs.has(name)) { res.writeHead(404).end('<Error><Code>BlobNotFound</Code></Error>'); return; }
-      res.writeHead(200).end(blobs.get(name));
+      if (!etags.has(name)) etags.set(name, `"0x${++version}"`);
+      res.writeHead(200, { ETag: etags.get(name) }).end(blobs.get(name));
     } else if (req.method === 'DELETE') {
       const existed = blobs.delete(name);
       res.writeHead(existed ? 202 : 404).end();
@@ -106,8 +119,20 @@ describe('failover config', () => {
     const cfg = loadConfig(env);
     assert.deepEqual(cfg, {
       role: 'backup', account: 'xujxstgagent', container: 'agents-chat-snapshots',
-      subscription: '7f31cba8-b597-4129-b158-8f21a7395bd0', snapshotMinutes: 15, keepDays: 7, keepCount: 20,
+      subscription: '7f31cba8-b597-4129-b158-8f21a7395bd0', publicUrl: '', snapshotMinutes: 15, takeoverMinutes: 10, keepDays: 7, keepCount: 20,
     });
+  });
+
+  test('automatic failover reads the takeover time and checks the public URL from DEV_TUNNEL_URL', () => {
+    const base = { FAILOVER_ROLE: 'auto', FAILOVER_STORAGE_ACCOUNT: 'acct1' };
+    const cfg = loadConfig({ ...base, FAILOVER_TAKEOVER_MINUTES: '4', DEV_TUNNEL_URL: 'https://x-3000.inc1.devtunnels.ms/' });
+    assert.equal(cfg.role, 'auto');
+    assert.equal(cfg.takeoverMinutes, 4);
+    assert.equal(cfg.publicUrl, 'https://x-3000.inc1.devtunnels.ms');
+    assert.throws(() => loadConfig({ ...base, DEV_TUNNEL_URL: 'not a url' }), /DEV_TUNNEL_URL/);
+    assert.throws(() => loadConfig(base), /DEV_TUNNEL_URL/);
+    assert.equal(loadConfig({ FAILOVER_ROLE: 'backup', FAILOVER_STORAGE_ACCOUNT: 'acct1' }).publicUrl, '');
+    assert.throws(() => loadConfig({ ...base, DEV_TUNNEL_URL: 'https://x.ms', FAILOVER_TAKEOVER_MINUTES: '1' }), /at least 3/);
   });
 
   test('rejects unknown roles and values that would reach a shell or a URL', () => {
@@ -150,6 +175,20 @@ describe('blob store', () => {
     assert.deepEqual(await s.list('a/'), ['a/2', 'a/3', 'a/x&y']);
     service.state.failNext = 3;
     await assert.rejects(s.get('a/2'), /HTTP 503 ServerBusy/);
+  });
+
+  test('conditional writes return ETags and fail with ConflictError when the blob changed or exists', async () => {
+    const s = store();
+    const first = await s.put('lease.json', Buffer.from('1'), 'application/json', { ifNoneMatch: '*' });
+    assert.ok(first);
+    await assert.rejects(s.put('lease.json', Buffer.from('x'), 'application/json', { ifNoneMatch: '*' }), ConflictError);
+    const got = await s.getWithEtag('lease.json');
+    assert.deepEqual([got.data.toString(), got.etag], ['1', first]);
+    const second = await s.put('lease.json', Buffer.from('2'), 'application/json', { ifMatch: first });
+    assert.notEqual(second, first);
+    await assert.rejects(s.put('lease.json', Buffer.from('3'), 'application/json', { ifMatch: first }), ConflictError);
+    assert.equal((await s.get('lease.json')).toString(), '2');
+    assert.equal(await s.getWithEtag('missing'), null);
   });
 
   test('reports authentication failures without retrying', async () => {
@@ -319,3 +358,270 @@ describe('snapshots', () => {
   });
 });
 
+
+describe('snapshots for automatic failover', () => {
+  test('record the lease epoch, and publish nothing when the confirm check fails', async () => {
+    const data = path.join(tmp, 'data');
+    fs.mkdirSync(data);
+    makeDb(path.join(data, 'chats.db'), ['one']).close();
+    const opts = { store: store(), dataDir: data, workDir: path.join(tmp, 'work'), host: 'A', takeOver: true };
+    const ok = await takeSnapshot({ ...opts, epoch: 3, confirm: async () => {} });
+    assert.equal(JSON.parse(service.state.blobs.get('latest.json')).epoch, 3);
+    await assert.rejects(
+      takeSnapshot({ ...opts, force: true, epoch: 3, confirm: async () => { throw new GuardError('lost the lease'); } }),
+      /lost the lease/);
+    assert.equal(JSON.parse(service.state.blobs.get('latest.json')).id, ok.id, 'latest.json still points at the earlier snapshot');
+    assert.equal((await listSnapshots(store())).filter((s) => s.complete).length, 1, 'no manifest for the refused snapshot');
+  });
+});
+
+// An in-memory blob store with the same conditional-write rules as Azure, so the agent tests run fast.
+function memoryStore() {
+  const blobs = new Map();
+  let version = 0;
+  const s = { blobs, down: false };
+  const up = () => { if (s.down) throw new Error('getaddrinfo ENOTFOUND'); };
+  s.getWithEtag = async (name) => { up(); const b = blobs.get(name); return b ? { data: b.data, etag: b.etag } : null; };
+  s.get = async (name) => (await s.getWithEtag(name))?.data ?? null;
+  s.put = async (name, data, type, { ifMatch, ifNoneMatch } = {}) => {
+    up();
+    const cur = blobs.get(name);
+    if (ifNoneMatch === '*' && cur) throw new ConflictError('exists');
+    if (ifMatch && cur?.etag !== ifMatch) throw new ConflictError('changed');
+    const etag = '"' + ++version + '"';
+    blobs.set(name, { data: Buffer.from(data), etag });
+    return etag;
+  };
+  s.list = async (prefix) => { up(); return [...blobs.keys()].filter((n) => n.startsWith(prefix)).sort(); };
+  s.delete = async (name) => { up(); blobs.delete(name); };
+  return s;
+}
+
+const MIN = 60_000;
+
+// Two (or more) servers sharing one store and one fake clock. Each server's "watchdog" runs the app exactly
+// when its agent says serve; checkPublic is healthy when any running app is healthy.
+function cluster() {
+  const c = { store: memoryStore(), t: 0, hosts: {}, publicOverride: null };
+  c.latest = () => JSON.parse(c.store.blobs.get('latest.json')?.data ?? 'null');
+  c.lease = () => JSON.parse(c.store.blobs.get('lease.json').data);
+  c.add = (host, opts = {}) => {
+    const h = { host, dead: false, healthy: true, running: false, activeReplies: 0, restores: [], snapshots: [], logs: [] };
+    const watchdog = () => {
+      const d = h.agent?.state().decision;
+      if (h.dead || d === 'standby') h.running = false;
+      else if (d === 'serve') h.running = true;
+    };
+    h.agent = createAgent({
+      store: c.store, host, takeoverMs: 10 * MIN, snapshotMs: 15 * MIN, tickMs: 30_000, pollMs: 1000,
+      mono: () => c.t, now: () => new Date(Date.UTC(2026, 0, 1) + c.t), sleep: async (ms) => { c.t += ms; },
+      checkLocal: async () => {
+        watchdog();
+        return { listening: h.running, ok: h.running && h.healthy, activeReplies: h.running ? h.activeReplies : undefined };
+      },
+      checkPublic: async () => c.publicOverride ?? Object.values(c.hosts).some((x) => x.running && x.healthy && !x.dead),
+      restore: async ({ id }) => {
+        watchdog();
+        if (h.running) throw new GuardError('Agents-Chat is running.');
+        h.restores.push(id);
+      },
+      snapshot: async ({ epoch, confirm }) => {
+        const id = snapshotId(new Date(Date.UTC(2026, 0, 1) + c.t + h.snapshots.length));
+        await confirm();
+        const manifest = { format: 1, id, host, epoch, createdAt: new Date().toISOString(),
+          files: [{ name: 'chats.db', blob: 'snapshots/' + id + '/chats.db.gz', size: 1, sha256: '0'.repeat(64) }] };
+        await c.store.put('latest.json', Buffer.from(JSON.stringify(manifest)));
+        h.snapshots.push(id);
+      },
+      log: (m) => h.logs.push(m),
+      ...opts,
+    });
+    h.tick = async () => {
+      if (h.dead) return;
+      await h.agent.tick();
+      await h.agent.idle();
+      watchdog();
+    };
+    h.decision = () => h.agent.state().decision;
+    c.hosts[host] = h;
+    return h;
+  };
+  // Advance the clock in 30-second ticks, ticking every live server.
+  c.run = async (ms) => {
+    for (const end = c.t + ms; c.t < end;) {
+      c.t += 30_000;
+      for (const h of Object.values(c.hosts)) await h.tick();
+    }
+  };
+  return c;
+}
+
+async function startPair() {
+  const c = cluster();
+  const a = c.add('A');
+  const b = c.add('B');
+  await claimLease({ store: c.store, host: 'A' });
+  await a.tick();
+  await b.tick();
+  return { c, a, b };
+}
+
+describe('automatic failover agent', () => {
+  test('claim makes one server primary; the other stands by, and a second claim is refused', async () => {
+    const { c, a, b } = await startPair();
+    assert.equal(a.decision(), 'serve');
+    assert.equal(b.decision(), 'standby');
+    assert.deepEqual(a.restores, [], 'the first primary keeps its own data');
+    assert.equal(c.latest().host, 'A', 'the primary uploads a snapshot');
+    await assert.rejects(claimLease({ store: c.store, host: 'B' }), /A already holds the lease/);
+    assert.equal((await claimLease({ store: c.store, host: 'A' })).status, 'held');
+
+    await c.run(30 * MIN);
+    assert.equal(b.decision(), 'standby', 'a renewed lease is never taken over');
+    assert.equal(c.lease().holder, 'A');
+  });
+
+  test('the standby takes over only when the lease is stale and the public URL is down, restoring first', async () => {
+    const { c, a, b } = await startPair();
+    const snapshotOfA = c.latest().id;
+
+    // A loses storage but keeps serving: the lease goes stale, yet the public URL is healthy.
+    c.store.down = true;
+    await a.tick();
+    c.store.down = false;
+    a.tick = async () => {};
+    await c.run(20 * MIN);
+    assert.equal(b.decision(), 'standby');
+    assert.match(b.agent.state().message, /public URL is healthy/);
+
+    // A's server dies.
+    a.dead = true;
+    a.running = false;
+    await c.run(60_000);
+    assert.equal(b.decision(), 'standby', 'one failed check is not enough');
+    await c.run(60_000);
+    assert.equal(b.decision(), 'serve');
+    assert.deepEqual(b.restores, [snapshotOfA]);
+    assert.equal(c.latest().host, 'B', 'B publishes the restored data before serving');
+    assert.deepEqual([c.lease().holder, c.lease().epoch, c.lease().previousHolder], ['B', 2, 'A']);
+
+    // A comes back and is fenced: it sees B's lease and stops.
+    a.dead = false;
+    a.running = true;
+    a.tick = async () => { await a.agent.tick(); await a.agent.idle(); };
+    await a.tick();
+    assert.equal(a.decision(), 'standby');
+    assert.ok(a.logs.some((m) => /B took the lease \(epoch 2\)/.test(m)));
+  });
+
+  test('handover drains, stops, uploads a final snapshot and releases; the standby restores it and serves', async () => {
+    const { c, a, b } = await startPair();
+    a.activeReplies = 1;
+    const request = a.agent.handle({ id: 'r1', action: 'handover', drainSeconds: 60 });
+    const result = await request;
+    assert.equal(result.ok, true, result.message);
+    assert.ok(a.logs.some((m) => /1 running agent reply will be interrupted/.test(m)), 'gives up waiting after the drain time');
+    assert.equal(a.decision(), 'standby');
+    assert.equal(c.lease().released, true);
+    const finalSnapshot = c.latest();
+    assert.equal(finalSnapshot.host, 'A');
+
+    await b.tick();
+    assert.equal(b.decision(), 'serve');
+    assert.deepEqual(b.restores, [finalSnapshot.id]);
+    assert.deepEqual([c.lease().holder, c.lease().epoch, c.lease().released], ['B', 2, false]);
+    await a.tick();
+    assert.equal(a.decision(), 'standby');
+
+    // And back again.
+    assert.equal((await b.agent.handle({ id: 'r2', action: 'handover' })).ok, true);
+    await a.tick();
+    assert.equal(a.decision(), 'serve');
+    assert.equal(a.restores.length, 1);
+    assert.equal(c.lease().epoch, 3);
+  });
+
+  test('a released lease that nobody takes is taken back without a restore', async () => {
+    const { c, a, b } = await startPair();
+    b.dead = true;
+    assert.equal((await a.agent.handle({ id: 'r1', action: 'handover' })).ok, true);
+    await c.run(9 * MIN);
+    assert.equal(a.decision(), 'standby');
+    await c.run(2 * MIN);
+    assert.equal(a.decision(), 'serve');
+    assert.deepEqual(a.restores, []);
+    assert.deepEqual([c.lease().holder, c.lease().epoch, c.lease().previousHolder], ['A', 2, 'A']);
+  });
+
+  test('handover is refused on the standby, and a failed final snapshot keeps the primary serving', async () => {
+    const { c, a, b } = await startPair();
+    assert.match((await b.agent.handle({ id: 'r1', action: 'handover' })).message, /does not hold the lease/);
+    const realPut = c.store.put;
+    c.store.put = async (name, ...rest) => {
+      if (name === 'latest.json') throw new Error('HTTP 500');
+      return realPut(name, ...rest);
+    };
+    const result = await a.agent.handle({ id: 'r2', action: 'handover' });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /final snapshot failed/);
+    c.store.put = realPut;
+    await a.tick();
+    assert.equal(a.decision(), 'serve');
+    assert.equal(c.lease().released, false);
+  });
+
+  test('takeover is refused while the primary answers the public URL, unless forced', async () => {
+    const { c, a, b } = await startPair();
+    const refused = await b.agent.handle({ id: 'r1', action: 'takeover' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.message, /A holds the lease and the public URL is healthy/);
+    assert.equal(c.lease().holder, 'A');
+
+    const forced = await b.agent.handle({ id: 'r2', action: 'takeover', force: true });
+    assert.equal(forced.ok, true, forced.message);
+    assert.equal(b.decision(), 'serve');
+    assert.equal(b.restores.length, 1);
+    await a.tick();
+    assert.equal(a.decision(), 'standby');
+  });
+
+  test('a primary whose app stays unhealthy stops renewing, so the standby takes over', async () => {
+    const { c, a, b } = await startPair();
+    a.healthy = false;
+    await c.run(6 * MIN);
+    assert.equal(c.lease().holder, 'A');
+    assert.match(a.agent.state().message, /not renewing the lease/);
+    await c.run(12 * MIN);
+    assert.equal(b.decision(), 'serve');
+    assert.equal(a.decision(), 'standby');
+  });
+
+  test('when storage is unreachable nothing changes, except that the last holder serves if everything is down', async () => {
+    const { c, a, b } = await startPair();
+    c.store.down = true;
+    await c.run(60 * MIN);
+    assert.equal(a.decision(), 'serve', 'the primary keeps serving');
+    assert.equal(b.decision(), 'standby', 'the standby cannot take over without storage');
+
+    // The primary restarts (say, a reboot) while storage is still down: it does not know it holds the lease.
+    const persisted = { host: 'A', holder: 'A' };
+    a.running = false;
+    const a2 = c.add('A', { persisted });
+    await c.run(19 * MIN);
+    assert.equal(a2.decision(), 'unknown');
+    await c.run(3 * MIN);
+    assert.equal(a2.decision(), 'serve');
+    assert.equal(b.decision(), 'standby');
+  });
+
+  test('a lost race for the lease is re-read, not retried blindly', async () => {
+    const { c, b } = await startPair();
+    const { lease, etag } = await readLease(c.store);
+    await writeLease(c.store, { ...lease, seq: 99 }, etag);
+    await assert.rejects(writeLease(c.store, { ...lease, holder: 'B' }, etag), ConflictError);
+    c.store.blobs.set('lease.json', { data: Buffer.from('{"format":1}'), etag: '"x"' });
+    await assert.rejects(readLease(c.store), /lease.json is not valid/);
+    await b.tick();
+    assert.equal(b.decision(), 'standby', 'an unreadable lease changes nothing');
+  });
+});

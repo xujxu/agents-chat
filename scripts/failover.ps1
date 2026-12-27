@@ -4,6 +4,11 @@
 #   .\scripts\failover.ps1 snapshot
 #   .\scripts\failover.ps1 restore -DryRun
 #   .\scripts\failover.ps1 restore                 # stop the service first
+# Automatic failover (FAILOVER_ROLE=auto):
+#   .\scripts\failover.ps1 status
+#   .\scripts\failover.ps1 claim                   # first-time setup, on the primary
+#   .\scripts\failover.ps1 handover                # on the primary: move service to the standby
+#   .\scripts\failover.ps1 takeover                # on the standby, when the primary is down
 param(
     [Parameter(Position = 0)][string]$Command,
     [string]$ProjectDir = $env:AGENTS_CHAT_PROJECT_DIR,
@@ -11,6 +16,7 @@ param(
     [switch]$DryRun,
     [switch]$Force,
     [switch]$TakeOver,
+    [int]$DrainSeconds = -1,
     [switch]$Help
 )
 
@@ -26,6 +32,7 @@ else {
     if ($DryRun) { $cliArgs += '--dry-run' }
     if ($Force) { $cliArgs += '--force' }
     if ($TakeOver) { $cliArgs += '--take-over' }
+    if ($DrainSeconds -ge 0) { $cliArgs += @('--drain-seconds', $DrainSeconds) }
 }
 
 & $node.Source (Join-Path $PSScriptRoot 'failover\cli.mjs') @cliArgs

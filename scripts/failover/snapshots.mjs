@@ -70,7 +70,7 @@ export function parseManifest(buf) {
   return m;
 }
 
-async function readLatest(store) {
+export async function readLatest(store) {
   const buf = await store.get('latest.json');
   return buf ? parseManifest(buf) : null;
 }
@@ -78,8 +78,10 @@ async function readLatest(store) {
 /**
  * Snapshot every *.db in dataDir and upload it unless nothing changed since the latest snapshot.
  * Reads the databases through SQLite (VACUUM INTO), so it is safe while the app is running and writing.
+ * Automatic failover passes the lease `epoch` (recorded in the manifest) and a `confirm` check that runs
+ * after the databases are uploaded and before the manifest, so a server that lost the lease publishes nothing.
  */
-export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = false, force = false, keepDays = 7, keepCount = 20, log = () => {}, now = () => new Date() }) {
+export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = false, force = false, epoch, confirm, keepDays = 7, keepCount = 20, log = () => {}, now = () => new Date() }) {
   const names = fs.existsSync(dataDir) ? fs.readdirSync(dataDir).filter((n) => DB_NAME.test(n)).sort() : [];
   if (!names.length) throw new Error(`No databases found in ${dataDir}.`);
 
@@ -124,10 +126,12 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
       f.gzipSize = gz.length;
       uploaded += gz.length;
     }
+    if (confirm) await confirm();
     const manifest = Buffer.from(JSON.stringify({
       format: 1,
       id,
       host,
+      ...(epoch === undefined ? {} : { epoch }),
       createdAt: now().toISOString(),
       files: files.map(({ name, size, gzipSize, sha256: hash }) => ({ name, blob: `snapshots/${id}/${name}.gz`, size, gzipSize, sha256: hash })),
     }, null, 2));
@@ -180,7 +184,7 @@ export async function pruneSnapshots({ store, keep, keepDays, keepCount, now = (
 export async function restoreSnapshot({ store, dataDir, workDir, id, dryRun = false, isServiceRunning = async () => false, log = () => {}, now = () => new Date() }) {
   if (id && !SNAPSHOT_ID.test(id)) throw new Error(`Not a snapshot id: ${id}`);
   const buf = await store.get(id ? `snapshots/${id}/manifest.json` : 'latest.json');
-  if (!buf) throw new Error(id ? `Snapshot ${id} was not found (or is incomplete).` : 'No snapshot has been uploaded yet.');
+  if (!buf) throw Object.assign(new Error(id ? `Snapshot ${id} was not found (or is incomplete).` : 'No snapshot has been uploaded yet.'), { code: 'NO_SNAPSHOT' });
   const manifest = parseManifest(buf);
   log(`Restoring snapshot ${manifest.id} from ${manifest.host}, taken ${manifest.createdAt}.`);
 

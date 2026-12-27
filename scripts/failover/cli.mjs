@@ -3,7 +3,8 @@
 // them on a standby server. See docs/deploy-windows.md#warm-standby-failover.
 //
 // Run it through scripts/failover.ps1. The service watchdog runs `snapshot --scheduled` when
-// FAILOVER_ROLE=backup is set in .env.local.
+// FAILOVER_ROLE=backup is set in .env.local, and keeps `agent` running when FAILOVER_ROLE=auto.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,28 +12,41 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { azTokenProvider, createBlobStore } from './blob.mjs';
 import { ConfigError, loadConfig, readEnvFile, resolvePaths } from './config.mjs';
-import { GuardError, listSnapshots, restoreSnapshot, takeSnapshot } from './snapshots.mjs';
+import { claimLease, createAgent, readLease } from './lease.mjs';
+import { GuardError, listSnapshots, readLatest, restoreSnapshot, takeSnapshot } from './snapshots.mjs';
 
 const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
-const USAGE = `Usage: scripts/failover.ps1 <snapshot|restore|list> [options]
+const TICK_MS = 30_000;
+const COMMANDS = ['snapshot', 'restore', 'list', 'status', 'claim', 'handover', 'takeover', 'agent'];
+const USAGE = `Usage: scripts/failover.ps1 <command> [options]
 
   snapshot   Upload a snapshot of the databases now (skipped when nothing changed).
   restore    Download the latest snapshot (or --snapshot <id>), verify it, and replace the
              databases. Stop the service first. The old files are kept in <root>/failover.
   list       Show the snapshots in storage.
 
-Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver):
+Automatic failover (FAILOVER_ROLE=auto):
+  status     Show which server holds the lease and what this server is doing.
+  claim      First-time setup: make this server the primary (only when no server is yet).
+  handover   On the primary: let running replies finish, stop the app, upload a final
+             snapshot and release the lease, so the standby takes over.
+  takeover   On the standby: take the lease now. Refused while the primary answers the
+             public URL, unless --force.
+
+Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver, -DrainSeconds):
   --project-dir <dir>  Deployment root that contains shared/ (default: the root this script
                        was deployed into), or a plain checkout.
   --snapshot <id>      restore: a specific snapshot id (default: the latest).
   --dry-run            restore: download and verify only; change nothing.
   --force              snapshot: upload even when nothing changed.
+                       takeover: take the lease even though the primary looks healthy.
+  --drain-seconds <n>  handover: how long to wait for running replies (default 600).
   --take-over          snapshot: upload even though the latest snapshot came from another
                        server (use once after this server became the primary).
 
 Settings come from .env.local: FAILOVER_STORAGE_ACCOUNT (required), FAILOVER_CONTAINER,
-FAILOVER_SUBSCRIPTION, FAILOVER_KEEP_DAYS, FAILOVER_KEEP_COUNT.`;
+FAILOVER_SUBSCRIPTION, FAILOVER_KEEP_DAYS, FAILOVER_KEEP_COUNT, FAILOVER_TAKEOVER_MINUTES.`;
 
 function makeLogger(file) {
   return (msg) => {
@@ -56,6 +70,74 @@ async function isHealthy(port) {
   }
 }
 
+/** The app on this server: listening at all, healthy (HTTP 200), and how many replies are running. */
+async function localHealth(port) {
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(5000) });
+  } catch {
+    return { listening: false, ok: false };
+  }
+  const body = await res.json().catch(() => ({}));
+  return { listening: true, ok: res.ok, activeReplies: body?.activeReplies };
+}
+
+/** Whoever serves the public URL (this server or the other one) answers /api/health with ok: true. */
+async function publicHealth(url) {
+  const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(10_000), redirect: 'manual' });
+  if (!res.ok) return false;
+  const body = await res.json().catch(() => null);
+  return body?.ok === true;
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// The watchdog reads this file every few seconds; write a temp file and rename it into place.
+function writeJsonAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      // Windows refuses the rename while a reader has the file open; that lasts milliseconds.
+      if (i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The agent's state, or null when no agent is running for this deployment. */
+function liveAgentState(paths) {
+  const state = readJson(paths.stateFile);
+  if (!state || !processAlive(state.pid)) return null;
+  if (!(Date.now() - Date.parse(state.updatedAt) < 4 * TICK_MS)) return null;
+  return state;
+}
+
 function deployLockHeld(file) {
   if (!file || !fs.existsSync(file)) return false;
   try {
@@ -76,21 +158,27 @@ async function main(argv) {
       'dry-run': { type: 'boolean', default: false },
       force: { type: 'boolean', default: false },
       'take-over': { type: 'boolean', default: false },
+      'drain-seconds': { type: 'string' },
+      'parent-pid': { type: 'string' },
       scheduled: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
   const command = positionals[0];
-  if (values.help || !['snapshot', 'restore', 'list'].includes(command) || positionals.length > 1) {
+  if (values.help || !COMMANDS.includes(command) || positionals.length > 1) {
     process.stdout.write(`${USAGE}\n`);
     return values.help ? 0 : 2;
   }
 
   const paths = resolvePaths({ projectDir: values['project-dir'], scriptsDir: SCRIPTS_DIR });
-  const log = makeLogger(values.scheduled ? path.join(paths.logsDir, 'failover.log') : null);
+  const toFile = values.scheduled || command === 'agent';
+  const log = makeLogger(toFile ? path.join(paths.logsDir, 'failover.log') : null);
   const config = loadConfig(readEnvFile(paths.envFile));
   // The watchdog checks the role too; re-check in case .env.local changed in between.
   if (values.scheduled && config.role !== 'backup') return 0;
+  if (command === 'agent' && config.role !== 'auto') return 0;
+  // AGENTS_CHAT_FAILOVER_HOST lets one machine run two test servers; real servers use their host name.
+  const host = process.env.AGENTS_CHAT_FAILOVER_HOST || os.hostname();
 
   const store = createBlobStore({
     account: config.account,
@@ -107,13 +195,42 @@ async function main(argv) {
     return 0;
   }
 
+  if (command === 'agent') return runAgent({ paths, config, store, host, log, parentPid: Number(values['parent-pid']) || null });
+  if (command === 'status') return showStatus({ paths, config, store, host });
+  if (command === 'claim') {
+    const { status, lease } = await claimLease({ store, host });
+    process.stdout.write(status === 'held'
+      ? `This server (${host}) already holds the lease (epoch ${lease.epoch}).\n`
+      : `This server (${host}) now holds the lease (epoch 1). Set FAILOVER_ROLE=auto here, then on the other server.\n`);
+    return 0;
+  }
+  if (command === 'handover' || command === 'takeover') {
+    if (config.role !== 'auto') throw new GuardError(`FAILOVER_ROLE is ${config.role}, not auto, on this server.`);
+    let drainSeconds;
+    if (values['drain-seconds'] !== undefined) {
+      drainSeconds = Number(values['drain-seconds']);
+      if (!Number.isInteger(drainSeconds) || drainSeconds < 0) throw new ConfigError('--drain-seconds must be a whole number of seconds.');
+    }
+    return sendRequest({ paths, action: command, force: values.force, drainSeconds });
+  }
+
   if (command === 'snapshot') {
+    let epoch;
+    if (config.role === 'auto') {
+      // Only the lease holder publishes snapshots; one from the standby would be restored at the next takeover.
+      const cur = await readLease(store);
+      if (cur && (cur.lease.holder !== host || cur.lease.released)) {
+        throw new GuardError(`${cur.lease.holder} holds the lease, so this server must not upload snapshots.`);
+      }
+      epoch = cur?.lease.epoch;
+    }
     await takeSnapshot({
       store,
       dataDir: paths.dataDir,
       workDir: paths.workDir,
-      host: os.hostname(),
-      takeOver: values['take-over'],
+      host,
+      epoch,
+      takeOver: values['take-over'] || config.role === 'auto',
       force: values.force,
       keepDays: config.keepDays,
       keepCount: config.keepCount,
@@ -136,12 +253,133 @@ async function main(argv) {
   return 0;
 }
 
+async function runAgent({ paths, config, store, host, log, parentPid }) {
+  const envStamp = () => {
+    try {
+      return fs.statSync(paths.envFile).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  const stamp = envStamp();
+  const persisted = readJson(paths.stateFile) ?? {};
+  const agent = createAgent({
+    store,
+    host,
+    takeoverMs: config.takeoverMinutes * 60_000,
+    snapshotMs: config.snapshotMinutes * 60_000,
+    tickMs: TICK_MS,
+    checkLocal: () => localHealth(paths.port),
+    checkPublic: () => publicHealth(config.publicUrl),
+    restore: async ({ id }) => {
+      if (deployLockHeld(paths.deployLock)) throw new GuardError('A deployment is running (deploy.lock is held).');
+      return restoreSnapshot({
+        store, dataDir: paths.dataDir, workDir: paths.workDir, id, log,
+        isServiceRunning: async () => (await localHealth(paths.port)).listening,
+      });
+    },
+    snapshot: ({ force, epoch, confirm }) => takeSnapshot({
+      store, dataDir: paths.dataDir, workDir: paths.workDir, host, takeOver: true, force, epoch, confirm,
+      keepDays: config.keepDays, keepCount: config.keepCount, log,
+    }),
+    persisted,
+    saveState: (state) => {
+      try {
+        writeJsonAtomic(paths.stateFile, { pid: process.pid, ...state });
+      } catch (err) {
+        log(`Could not write ${paths.stateFile}: ${err.message}`);
+      }
+    },
+    log,
+  });
+  log(`Agent started (pid ${process.pid}) on ${host}: takeover after ${config.takeoverMinutes} minutes; public URL ${config.publicUrl}.`);
+
+  let nextTick = 0;
+  for (;;) {
+    if (parentPid && !processAlive(parentPid)) {
+      log('The service watchdog exited; stopping the agent.');
+      break;
+    }
+    if (envStamp() !== stamp) {
+      log('.env.local changed; restarting the agent.');
+      break;
+    }
+    const request = readJson(paths.requestFile);
+    if (request) {
+      fs.rmSync(paths.requestFile, { force: true });
+      // Ignore a request left behind by a CLI that gave up long ago.
+      if (typeof request.id === 'string' && Date.now() - Date.parse(request.at) < 10 * 60_000) {
+        await agent.handle(request);
+      }
+    }
+    if (performance.now() >= nextTick) {
+      await agent.tick();
+      nextTick = performance.now() + TICK_MS;
+    }
+    await sleep(1000);
+  }
+  await agent.idle();
+  return 0;
+}
+
+async function sendRequest({ paths, action, force, drainSeconds }) {
+  const agent = liveAgentState(paths);
+  if (!agent) throw new GuardError('The failover agent is not running here. Is the Agents-Chat task running with FAILOVER_ROLE=auto?');
+  const id = crypto.randomUUID();
+  writeJsonAtomic(paths.requestFile, { id, action, force, drainSeconds, at: new Date().toISOString() });
+  process.stdout.write(`Asked the failover agent (pid ${agent.pid}) to ${action === 'handover' ? 'hand over' : 'take over'}...\n`);
+  const limit = Date.now() + ((drainSeconds ?? 600) + 15 * 60) * 1000;
+  let shown = '';
+  while (Date.now() < limit) {
+    await sleep(1000);
+    const state = readJson(paths.stateFile);
+    if (state?.lastRequest?.id === id) {
+      process.stdout.write(`${state.lastRequest.message}\n`);
+      return state.lastRequest.ok ? 0 : 3;
+    }
+    if (state?.message && state.message !== shown) {
+      shown = state.message;
+      process.stdout.write(`  ${shown}\n`);
+    }
+    if (state && !processAlive(state.pid)) throw new Error('The failover agent stopped before answering. See logs\\failover.log.');
+  }
+  throw new Error('Timed out waiting for the failover agent. See logs\\failover.log.');
+}
+
+async function showStatus({ paths, config, store, host }) {
+  const out = (s) => process.stdout.write(`${s}\n`);
+  out(`This server:     ${host} (FAILOVER_ROLE=${config.role})`);
+  try {
+    const cur = await readLease(store);
+    if (!cur) out('Lease:           none yet (run "failover.ps1 claim" on the primary)');
+    else {
+      const l = cur.lease;
+      out(`Lease:           ${l.holder}${l.holder === host ? ' (this server)' : ''}, epoch ${l.epoch}, ` +
+        (l.released ? `released at ${l.releasedAt}` : `renewed at ${l.renewedAt}`));
+    }
+    const latest = await readLatest(store);
+    out(`Latest snapshot: ${latest ? `${latest.id} from ${latest.host}` : 'none'}`);
+  } catch (err) {
+    out(`Storage:         ${err.message}`);
+  }
+  const agent = liveAgentState(paths);
+  if (agent) {
+    out(`Agent:           ${agent.decision} (pid ${agent.pid}, updated ${agent.updatedAt})`);
+    out(`                 ${agent.message}`);
+    if (agent.lastRequest) out(`Last request:    ${agent.lastRequest.action} at ${agent.lastRequest.at}: ${agent.lastRequest.message}`);
+  } else {
+    out(`Agent:           not running${config.role === 'auto' ? ' (the service watchdog starts it)' : ''}`);
+  }
+  return 0;
+}
+
 main(process.argv.slice(2)).then(
   (code) => process.exit(code),
   (err) => {
     const scheduled = process.argv.includes('--scheduled');
-    const log = makeLogger(scheduled ? path.join(resolvePaths({ scriptsDir: SCRIPTS_DIR }).logsDir, 'failover.log') : null);
-    log(scheduled ? `Snapshot failed: ${err.message}` : err.message);
+    const agent = process.argv.includes('agent');
+    const log = makeLogger(scheduled || agent ? path.join(resolvePaths({ scriptsDir: SCRIPTS_DIR }).logsDir, 'failover.log') : null);
+    log(scheduled ? `Snapshot failed: ${err.message}` : agent ? `Agent stopped: ${err.message}` : err.message);
     process.exit(err instanceof GuardError ? 3 : err instanceof ConfigError || err.code?.startsWith?.('ERR_PARSE_ARGS') ? 2 : 1);
   },
 );

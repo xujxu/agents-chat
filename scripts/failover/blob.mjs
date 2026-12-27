@@ -24,6 +24,9 @@ export function azTokenProvider({ subscription = '' } = {}) {
   };
 }
 
+/** A conditional write lost: the blob changed (If-Match) or already exists (If-None-Match). */
+export class ConflictError extends Error {}
+
 const xmlDecode = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 const encodeName = (name) => name.split('/').map(encodeURIComponent).join('/');
 
@@ -34,7 +37,7 @@ const encodeName = (name) => name.split('/').map(encodeURIComponent).join('/');
 export function createBlobStore({ account, container, getToken, endpoint, retryDelayMs = 2000 }) {
   const base = `${endpoint ?? `https://${account}.blob.core.windows.net`}/${container}`;
 
-  async function request(method, url, { headers = {}, body, ok = [200, 201, 202] } = {}) {
+  async function request(method, url, { headers = {}, body, ok = [200, 201, 202], conditional = false } = {}) {
     for (let attempt = 1; ; attempt++) {
       let res;
       try {
@@ -61,29 +64,43 @@ export function createBlobStore({ account, container, getToken, endpoint, retryD
         continue;
       }
       const code = text.match(/<Code>([^<]+)<\/Code>/)?.[1] ?? '';
-      throw new Error(`${method} ${url} returned HTTP ${res.status}${code ? ` ${code}` : ''}`);
+      const message = `${method} ${url} returned HTTP ${res.status}${code ? ` ${code}` : ''}`;
+      if (conditional && [409, 412].includes(res.status)) throw new ConflictError(message);
+      throw new Error(message);
     }
   }
 
+  async function getWithEtag(name) {
+    const res = await request('GET', `${base}/${encodeName(name)}`, { ok: [200, 404] });
+    if (res.status === 404) return null;
+    return { data: Buffer.from(await res.arrayBuffer()), etag: res.headers.get('etag') };
+  }
+
   return {
-    async put(name, data, contentType = 'application/octet-stream') {
-      await request('PUT', `${base}/${encodeName(name)}`, {
-        body: data,
-        headers: {
-          'x-ms-blob-type': 'BlockBlob',
-          'Content-Type': contentType,
-          // The service rejects the upload if the bytes it received do not match.
-          'Content-MD5': crypto.createHash('md5').update(data).digest('base64'),
-        },
-      });
+    /**
+     * Upload a blob and return its new ETag. `ifMatch` only replaces that version of the blob;
+     * `ifNoneMatch: '*'` only creates it. Either way a lost race throws ConflictError.
+     */
+    async put(name, data, contentType = 'application/octet-stream', { ifMatch, ifNoneMatch } = {}) {
+      const headers = {
+        'x-ms-blob-type': 'BlockBlob',
+        'Content-Type': contentType,
+        // The service rejects the upload if the bytes it received do not match.
+        'Content-MD5': crypto.createHash('md5').update(data).digest('base64'),
+      };
+      if (ifMatch) headers['If-Match'] = ifMatch;
+      if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
+      const res = await request('PUT', `${base}/${encodeName(name)}`, { body: data, headers, conditional: Boolean(ifMatch || ifNoneMatch) });
+      return res.headers.get('etag');
     },
 
     /** The blob's bytes, or null when it does not exist. */
     async get(name) {
-      const res = await request('GET', `${base}/${encodeName(name)}`, { ok: [200, 404] });
-      if (res.status === 404) return null;
-      return Buffer.from(await res.arrayBuffer());
+      return (await getWithEtag(name))?.data ?? null;
     },
+
+    /** The blob's bytes and ETag, or null when it does not exist. */
+    getWithEtag,
 
     async delete(name) {
       await request('DELETE', `${base}/${encodeName(name)}`, { ok: [202, 404] });
