@@ -331,6 +331,7 @@ must have the same `DEV_TUNNEL_URL`; `auto` refuses to run without it. Then:
 
 1. On the primary, claim the lease. This doesn't need `FAILOVER_ROLE=auto` yet:
    `C:\agents-chat\current\scripts\failover.ps1 claim`
+   The claiming server keeps its own data, even if the latest snapshot came from the other server.
 2. On the primary, set `FAILOVER_ROLE=auto` and run `scripts\restart.ps1`.
 3. On the standby, set `FAILOVER_ROLE=auto` *before* running
    `Enable-ScheduledTask -TaskName Agents-Chat-Startup` and `Start-ScheduledTask -TaskName Agents-Chat-Startup`.
@@ -344,7 +345,7 @@ role, the watchdog starts the app.
 | Command | What it does |
 |---|---|
 | `failover.ps1 status` | Shows the lease holder, the latest snapshot and what the local agent is doing. |
-| `failover.ps1 handover [-DrainSeconds 600]` | On the holder: waits for running agent replies (up to 10 minutes by default), stops the app, uploads a final snapshot and releases the lease. The other server takes over within a minute. |
+| `failover.ps1 handover [-DrainSeconds 600]` | On the holder: waits for running agent replies (up to 10 minutes by default), stops the app, uploads a final snapshot and releases the lease. The other server takes over within a minute. If it doesn't within 2 minutes (for example, its task isn't running), this server takes the lease back and serves again. |
 | `failover.ps1 takeover [-Force]` | On the standby: takes the lease now. It is refused while the public URL is healthy unless you add `-Force`, which loses the holder's changes since its last snapshot. |
 
 Logs: `shared\logs\failover.log` (agent) and `service-watchdog.log` (app start and stop).
@@ -357,11 +358,18 @@ but skip the health check, because the app is meant to be stopped.
   (`FAILOVER_SNAPSHOT_MINUTES`). A planned `handover` loses nothing.
 - When the old holder comes back, or after `takeover -Force`, both servers can serve for up
   to about 30 seconds before the old holder stops.
-- A holder that can't reach storage keeps serving. The standby doesn't take over while the
-  public URL is healthy. A server that starts while storage is unreachable waits two
-  takeover periods before serving, and only if it was the last holder.
+- A holder that can't reach storage keeps serving while its app is healthy. The standby
+  doesn't take over while the public URL is healthy. If the holder's app is also unhealthy
+  for 5 minutes plus `FAILOVER_TAKEOVER_MINUTES`, the holder stops its app, because the
+  standby may have taken over. A server that starts while storage is unreachable waits two
+  takeover periods before serving, and only if it was the last holder and the public URL is
+  down.
 - If restoring a snapshot keeps failing, the server keeps retrying and doesn't serve or
   renew the lease, so the other server can take it back.
+- The servers must have different computer names; the lease records the holder by name.
+- The standby takes over only when the holder stops renewing. If the holder's app is healthy
+  but its tunnel is down, the holder keeps renewing and the standby doesn't take over;
+  restart the tunnel or run `handover`.
 
 | Setting | Default | Meaning |
 |---|---|---|

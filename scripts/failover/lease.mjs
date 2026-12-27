@@ -65,7 +65,7 @@ export async function claimLease({ store, host, now = () => new Date() }) {
 export function createAgent({
   store, host, takeoverMs, snapshotMs, checkLocal, checkPublic, restore, snapshot,
   persisted = {}, saveState = () => {}, log = () => {},
-  tickMs = 30_000, pollMs = 1000, localGraceMs = 5 * 60_000, drainMs = 600_000, stopWaitMs = 120_000,
+  tickMs = 30_000, pollMs = 1000, localGraceMs = 5 * 60_000, drainMs = 600_000, stopWaitMs = 120_000, releaseWaitMs = 2 * 60_000,
   mono = () => performance.now(), now = () => new Date(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
   const s = {
@@ -158,7 +158,10 @@ export function createAgent({
   // Make the data current for this epoch. Returns false to retry on the next tick.
   async function prepare(lease) {
     const latest = await readLatest(store);
-    if (latest && latest.host !== host) {
+    if (latest && latest.host !== host && !lease.previousHolder) {
+      // Epoch from "failover.ps1 claim": the claiming server is the primary and its data is current.
+      say(`Claimed the lease; serving with the data on this server, not snapshot ${latest.id} from ${latest.host}.`);
+    } else if (latest && latest.host !== host) {
       setDecision('standby', `Holding the lease (epoch ${lease.epoch}); restoring snapshot ${latest.id} from ${latest.host} before serving.`);
       save();
       try {
@@ -185,8 +188,10 @@ export function createAgent({
   async function asHolder({ lease, etag }) {
     if (lease.released) {
       setDecision('standby', `Released the lease (epoch ${lease.epoch}); waiting for the other server to take over.`);
-      if (mono() - etagSince >= takeoverMs) {
-        return acquire(lease, etag, `No server took over within ${minutes(takeoverMs)}; taking the lease back.`);
+      // A running standby takes a released lease within a tick, so don't wait the full takeover time.
+      const waitMs = Math.min(takeoverMs, releaseWaitMs);
+      if (mono() - etagSince >= waitMs) {
+        return acquire(lease, etag, `No server took over within ${minutes(waitMs)}; taking the lease back.`);
       }
       return false;
     }
@@ -239,10 +244,22 @@ export function createAgent({
   async function onStorageError(err) {
     storageDownSince ??= mono();
     say(`Cannot read the lease; keeping the current state: ${err.message}`);
+    if (s.decision === 'serve') {
+      // The holder stops renewing once its app is unhealthy for localGraceMs, and the other server may take
+      // over takeoverMs later. If storage is unreachable only from here, this server would never see that,
+      // so it steps down rather than start serving alongside the new holder when its app recovers.
+      const local = await checkLocal();
+      if (local.ok) localOkAt = mono();
+      if (mono() - localOkAt > localGraceMs + takeoverMs) {
+        setDecision('standby', `Cannot read the lease and the app here has not been healthy for ${minutes(mono() - localOkAt)}; ` +
+          'the other server may have taken over, so stopping the app here.');
+      }
+      return;
+    }
     // Storage is the referee, so without it nothing moves, with one exception: when this server held
     // the lease last and nothing answers the public URL for twice the takeover time, serve rather than
     // leave both servers down. If the other server took over meanwhile, it answers the public URL.
-    if (s.decision === 'serve' || s.holder !== host || mono() - storageDownSince < 2 * takeoverMs) return;
+    if (s.holder !== host || mono() - storageDownSince < 2 * takeoverMs) return;
     publicBad = (await publicHealthy()) ? 0 : publicBad + 1;
     if (publicBad >= PUBLIC_FAILURES) {
       setDecision('serve', `Storage has been unreachable for ${minutes(mono() - storageDownSince)}, this server held the lease last, and the public URL is down; serving with the data on this server.`);
@@ -324,7 +341,8 @@ export function createAgent({
     seenEtag = await writeLease(store, { ...cur.lease, released: true, releasedAt: now().toISOString() }, cur.etag);
     etagSince = mono();
     s.readyEpoch = null;
-    const done = `Handed over: uploaded a final snapshot and released the lease (epoch ${epoch}). The other server takes over within a minute.`;
+    const done = `Handed over: uploaded a final snapshot and released the lease (epoch ${epoch}). The other server takes over within a minute; ` +
+      `if it doesn't within ${minutes(Math.min(takeoverMs, releaseWaitMs))}, this server serves again.`;
     say(done);
     return done;
   }

@@ -341,7 +341,9 @@ async function sendRequest({ paths, action, force, drainSeconds }) {
       shown = state.message;
       process.stdout.write(`  ${shown}\n`);
     }
-    if (state && !processAlive(state.pid)) throw new Error('The failover agent stopped before answering. See logs\\failover.log.');
+    if (state && (state.pid !== agent.pid || !processAlive(state.pid))) {
+      throw new Error('The failover agent stopped or restarted before answering. Run "failover.ps1 status", and see logs\\failover.log.');
+    }
   }
   throw new Error('Timed out waiting for the failover agent. See logs\\failover.log.');
 }
