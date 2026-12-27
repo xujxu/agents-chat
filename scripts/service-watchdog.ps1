@@ -39,15 +39,16 @@ function Stop-PortProcesses {
     }
 }
 
+# Not $Pid: that is PowerShell's read-only automatic variable, so binding it throws and nothing is stopped.
 function Stop-ProcessTree {
-    param([int]$Pid)
-    if (-not $Pid) { return }
+    param([int]$ProcessId)
+    if (-not $ProcessId) { return }
     try {
-        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$Pid" -ErrorAction SilentlyContinue
-        foreach ($child in $children) { Stop-ProcessTree -Pid ([int]$child.ProcessId) }
-        Stop-Process -Id $Pid -Force -ErrorAction SilentlyContinue
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" -ErrorAction SilentlyContinue
+        foreach ($child in $children) { Stop-ProcessTree -ProcessId ([int]$child.ProcessId) }
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
     } catch {
-        Write-ServiceLog "Failed to stop process tree at PID $Pid`: $($_.Exception.Message)"
+        Write-ServiceLog "Failed to stop process tree at PID $ProcessId`: $($_.Exception.Message)"
     }
 }
 
@@ -95,7 +96,7 @@ while (-not (Test-Path $StopFile)) {
     while (-not $proc.HasExited) {
         if (Test-Path $StopFile) {
             Write-ServiceLog 'Stop file detected; stopping child process tree.'
-            Stop-ProcessTree -Pid $proc.Id
+            Stop-ProcessTree -ProcessId $proc.Id
             break
         }
         Start-Sleep -Seconds 5
