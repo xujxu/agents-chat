@@ -189,7 +189,7 @@ describe('snapshots', () => {
     assert.deepEqual([...service.state.blobs.keys()].sort(), [
       'latest.json', `snapshots/${result.id}/chats.db.gz`, `snapshots/${result.id}/config.db.gz`, `snapshots/${result.id}/manifest.json`,
     ]);
-    assert.ok(!fs.existsSync(path.join(tmp, 'work', 'snapshot-tmp')), 'temporary copies are removed');
+    assert.deepEqual(fs.readdirSync(path.join(tmp, 'work')), [], 'temporary copies are removed');
 
     const target = path.join(tmp, 'standby');
     const restored = await restoreSnapshot({ store: store(), dataDir: target, workDir: path.join(tmp, 'work-b') });
@@ -225,6 +225,36 @@ describe('snapshots', () => {
     assert.equal(taken.status, 'uploaded', 'taking over uploads even when the data is the same');
     assert.equal(JSON.parse(service.state.blobs.get('latest.json')).host, 'B');
     db.close();
+  });
+
+  test('a manual snapshot during a scheduled upload does not break either one', async () => {
+    const data = path.join(tmp, 'data');
+    fs.mkdirSync(data);
+    makeDb(path.join(data, 'chats.db'), ['one']).close();
+    makeDb(path.join(data, 'config.db'), ['cfg']).close();
+    const opts = { dataDir: data, workDir: path.join(tmp, 'work'), host: 'A', force: true };
+    let t = Date.UTC(2026, 0, 1);
+    const now = () => new Date(t += 1000);
+
+    // Pause the first run at its first upload, and run the second one to completion meanwhile.
+    let paused;
+    const reachedUpload = new Promise((r) => { paused = r; });
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const slow = { ...store(), put: async (...args) => { paused(); await gate; return store().put(...args); } };
+    const first = takeSnapshot({ ...opts, store: slow, now });
+    await reachedUpload;
+    const second = await takeSnapshot({ ...opts, store: store(), now });
+    release();
+    const results = [await first, second];
+
+    assert.deepEqual(results.map((r) => r.status), ['uploaded', 'uploaded']);
+    for (const r of results) {
+      const target = path.join(tmp, `r-${r.id}`);
+      await restoreSnapshot({ store: store(), dataDir: target, workDir: path.join(tmp, 'wr'), id: r.id });
+      assert.deepEqual(rows(path.join(target, 'chats.db')), ['one']);
+    }
+    assert.deepEqual(fs.readdirSync(path.join(tmp, 'work')), []);
   });
 
   test('restore verifies first, keeps the old files, and leaves data alone on any failure', async () => {

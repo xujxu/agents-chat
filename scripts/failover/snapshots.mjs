@@ -90,8 +90,9 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
       'Only one server should upload snapshots. If this server is now the primary, run the snapshot once with --take-over.');
   }
 
-  const tmp = path.join(workDir, 'snapshot-tmp');
-  freshDir(tmp);
+  // Each run gets its own folder, so a manual snapshot during a scheduled one cannot mix their files.
+  fs.mkdirSync(workDir, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(workDir, 'snapshot-'));
   try {
     const files = [];
     for (const name of names) {
@@ -104,7 +105,7 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
       }
       checkDatabase(out, 'quick_check');
       const bytes = fs.readFileSync(out);
-      files.push({ name, out, size: bytes.length, sha256: sha256(bytes) });
+      files.push({ name, bytes, size: bytes.length, sha256: sha256(bytes) });
     }
 
     const same = latest && latest.files.length === files.length &&
@@ -117,7 +118,8 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
     const id = snapshotId(now());
     let uploaded = 0;
     for (const f of files) {
-      const gz = await gzip(fs.readFileSync(f.out), { level: 6 });
+      // Compress the exact bytes that were hashed.
+      const gz = await gzip(f.bytes, { level: 6 });
       await store.put(`snapshots/${id}/${f.name}.gz`, gz, 'application/gzip');
       f.gzipSize = gz.length;
       uploaded += gz.length;
