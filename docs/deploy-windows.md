@@ -244,6 +244,83 @@ C:\agents-chat\current\scripts\install-scheduled-task.ps1 -Tunnel None -Port 300
 Start-ScheduledTask -TaskName Agents-Chat-Startup
 ```
 
+## Optional: warm standby (failover)
+
+A second Windows server (the *standby*) can take over if this one (the *primary*) fails.
+The primary uploads a copy of the chat and settings databases to Azure Blob Storage
+every 15 minutes, only when something changed. On the standby you restore the latest copy
+and start the app. You lose at most the last snapshot interval of changes. Replies that
+were in progress stop, and agent sessions start fresh. This is off by default, and nothing
+runs unless you turn it on.
+
+**One-time setup**
+
+1. Create a storage account with a private container, and give each server's
+   `az login` account access. These are the example names; use your own:
+
+   ```powershell
+   az group create -n xujxagentrg -l southeastasia --subscription <subscription id>
+   az storage account create -n xujxstgagent -g xujxagentrg -l southeastasia --sku Standard_ZRS `
+     --min-tls-version TLS1_2 --allow-blob-public-access false --allow-shared-key-access false --subscription <subscription id>
+   az storage container create --account-name xujxstgagent -n agents-chat-snapshots --auth-mode login --subscription <subscription id>
+   az role assignment create --role "Storage Blob Data Contributor" --assignee <user or identity> `
+     --scope (az storage account show -n xujxstgagent -g xujxagentrg --subscription <subscription id> --query id -o tsv)
+   ```
+
+   Put the storage account in the standby's region, so it survives an outage of the
+   primary's region.
+
+2. On the primary, add these lines to `C:\agents-chat\shared\.env.local`. There is no need
+   to restart; the watchdog picks them up within a minute:
+
+   ```
+   FAILOVER_ROLE=backup
+   FAILOVER_STORAGE_ACCOUNT=xujxstgagent
+   FAILOVER_SUBSCRIPTION=<subscription id>
+   ```
+
+   Check it: `service-watchdog.log` shows `Failover role: backup`, and
+   `C:\agents-chat\shared\logs\failover.log` shows `Uploaded snapshot ...`. You can also run
+   `C:\agents-chat\current\scripts\failover.ps1 list`. Uploads use the `az login` of the
+   task's user.
+
+3. Prepare the standby with the same deployment (steps 1–7), but keep the app stopped:
+   - Use the same `.env.local`, including the same `NEXTAUTH_SECRET`, with `FAILOVER_ROLE=off`.
+   - Use the same agents at the same paths.
+   - Sign in to `az`, `devtunnel` and the agent CLIs.
+   - Run `Disable-ScheduledTask -TaskName Agents-Chat-Startup`.
+
+**Fail over** (elevated PowerShell on the standby)
+
+1. Make sure the primary is not running. If it can still be reached, stop it with
+   `Disable-ScheduledTask` and stop its processes. Two servers must never host the same
+   tunnel at once.
+2. Restore the latest snapshot. Add `-DryRun` first to only download and verify it:
+
+   ```powershell
+   C:\agents-chat\current\scripts\failover.ps1 restore
+   C:\agents-chat\current\scripts\restart.ps1
+   ```
+
+   The old databases are kept in `C:\agents-chat\failover\pre-restore-<time>`. To restore an
+   older snapshot, pass `-Snapshot <id>` from `failover.ps1 list`.
+3. The standby now hosts the same Dev Tunnel, so the URL and the Teams bot endpoint do not
+   change.
+4. To keep backups going from the standby, set `FAILOVER_ROLE=backup` in its `.env.local`
+   and run `failover.ps1 snapshot -TakeOver` once. Snapshots refuse to overwrite another
+   server's snapshots without `-TakeOver`.
+
+To move back, run the same steps the other way round.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FAILOVER_ROLE` | `off` | `backup` uploads snapshots from this server. |
+| `FAILOVER_STORAGE_ACCOUNT` | | Storage account name (required for `backup` and `failover.ps1`). |
+| `FAILOVER_CONTAINER` | `agents-chat-snapshots` | Container for the snapshots. |
+| `FAILOVER_SUBSCRIPTION` | Azure CLI default | Subscription id whose `az login` account is used. |
+| `FAILOVER_SNAPSHOT_MINUTES` | `15` | Minutes between snapshots (at least 5). |
+| `FAILOVER_KEEP_DAYS` / `FAILOVER_KEEP_COUNT` | `7` / `20` | Older snapshots are deleted, but the newest `FAILOVER_KEEP_COUNT` are always kept. |
+
 ## Troubleshooting
 
 | Symptom | What to do |

@@ -3,6 +3,7 @@
 node_modules/
 .next/
 .data/
+.failover/
 *.OPLOG.md
 test-results/
 cj.txt

@@ -52,6 +52,66 @@ function Stop-ProcessTree {
     }
 }
 
+# Warm-standby snapshots (docs/deploy-windows.md "Warm standby (failover)"). Off unless .env.local sets
+# FAILOVER_ROLE=backup; the setting is re-read every minute, so no restart or re-registration is needed.
+$FailoverCli = Join-Path $PSScriptRoot 'failover\cli.mjs'
+$script:FailoverRole = 'off'
+$script:FailoverProc = $null
+$script:FailoverNextCheck = (Get-Date).AddSeconds(60)
+$script:FailoverLastRun = [datetime]::MinValue
+
+function Get-FailoverSettings {
+    $values = @{}
+    $envFile = Join-Path $ProjectDir '.env.local'
+    if (-not (Test-Path $envFile)) { return $values }
+    foreach ($raw in Get-Content $envFile) {
+        $line = $raw.Trim()
+        if (-not $line.StartsWith('FAILOVER_')) { continue }
+        $parts = $line -split '=', 2
+        if ($parts.Count -ne 2) { continue }
+        $value = $parts[1].Trim()
+        if ($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))) {
+            $value = $value.Substring(1, $value.Length - 2)
+        }
+        $values[$parts[0].Trim()] = $value
+    }
+    return $values
+}
+
+function Invoke-FailoverSnapshotIfDue {
+    if ((Get-Date) -lt $script:FailoverNextCheck) { return }
+    $script:FailoverNextCheck = (Get-Date).AddSeconds(60)
+    try {
+        $settings = Get-FailoverSettings
+        $role = if ($settings['FAILOVER_ROLE']) { $settings['FAILOVER_ROLE'].Trim().ToLower() } else { 'off' }
+        if ($role -ne $script:FailoverRole) {
+            $script:FailoverRole = $role
+            if ($role -eq 'backup' -or $role -eq 'off') { Write-ServiceLog "Failover role: $role" }
+            else { Write-ServiceLog "Failover role '$role' is not supported; snapshots are off." }
+        }
+        if ($role -ne 'backup') { return }
+        if ($script:FailoverProc -and -not $script:FailoverProc.HasExited) { return }
+
+        $minutes = 15
+        $configured = 0
+        if ([int]::TryParse("$($settings['FAILOVER_SNAPSHOT_MINUTES'])", [ref]$configured) -and $configured -ge 5) { $minutes = $configured }
+        if ((Get-Date) -lt $script:FailoverLastRun.AddMinutes($minutes)) { return }
+        $script:FailoverLastRun = Get-Date
+
+        $nodeExe = 'node'
+        $nodePathFile = Join-Path $ProjectDir 'node-path.txt'
+        if (Test-Path $nodePathFile) { $nodeExe = (Get-Content $nodePathFile -Raw).Trim() }
+        # cli.mjs writes its own results to logs\failover.log.
+        $script:FailoverProc = Start-Process -FilePath $nodeExe `
+            -ArgumentList @("`"$FailoverCli`"", 'snapshot', '--scheduled') `
+            -WorkingDirectory $ProjectDir `
+            -WindowStyle Hidden `
+            -PassThru
+    } catch {
+        Write-ServiceLog "Failover snapshot could not start: $($_.Exception.Message)"
+    }
+}
+
 Write-ServiceLog 'Agents-Chat service watchdog starting...'
 Write-ServiceLog "User: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 Write-ServiceLog "ProjectDir: $ProjectDir"
@@ -99,6 +159,7 @@ while (-not (Test-Path $StopFile)) {
             Stop-ProcessTree -ProcessId $proc.Id
             break
         }
+        Invoke-FailoverSnapshotIfDue
         Start-Sleep -Seconds 5
         try { $proc.Refresh() } catch { break }
     }
