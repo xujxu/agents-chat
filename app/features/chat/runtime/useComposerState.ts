@@ -218,7 +218,7 @@ export function useComposerState() {
 
   function prepareSubmission() {
     const revision = inputRevisionRef.current;
-    let text = toMarkdownLists((inputRef.current || composerRef.current?.value || '').trim());
+    let text = toMarkdownLists(inputRef.current || composerRef.current?.value || '').trim();
     for (const { text: linkText, href } of pastedLinksRef.current) {
       const index = text.indexOf(linkText);
       if (index !== -1) text = `${text.slice(0, index)}[${linkText}](${href})${text.slice(index + linkText.length)}`;

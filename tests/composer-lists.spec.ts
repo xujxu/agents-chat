@@ -93,3 +93,15 @@ test('composer lists: a list queued as a follow-up while the agent works is queu
     await deleteAgent(api, agentId);
   }
 });
+test('composer lists: sending with an unfinished bullet drops it', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('- first');
+  await box.press('Enter');
+  await expect(box).toHaveValue('• first\n• ');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
+    .toEqual(['- first']);
+});

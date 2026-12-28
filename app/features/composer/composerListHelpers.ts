@@ -7,7 +7,31 @@ export type ComposerEdit = { start: number; end: number; text: string; caret: nu
 export const COMPOSER_BULLET = '•';
 
 const LIST_ITEM = /^([ \t]*)(•|[-*]|(\d{1,9})([.)]))[ \t]/;
-const FENCE = /^[ \t]*(```|~~~)/;
+const EMPTY_ITEM = /^[ \t]*(?:•[ \t]*|(?:[-*]|\d{1,9}[.)])[ \t]+)$/;
+const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+
+type Fence = { char: string; length: number } | null;
+
+/** The code block state after `line`. As in CommonMark, only a fence of the same character and at least the same length closes a block. */
+function nextFence(open: Fence, line: string): Fence {
+  const match = FENCE_LINE.exec(line);
+  if (!match) return open;
+  const [, run, rest] = match;
+  if (open) return run[0] === open.char && run.length >= open.length && !rest.trim() ? null : open;
+  if (run[0] === '`' && rest.includes('`')) return null; // ```inline code```, not a fence
+  return { char: run[0], length: run.length };
+}
+
+/** For each line, true if it is a code fence or inside a code block. */
+function codeLines(lines: string[]): boolean[] {
+  let open: Fence = null;
+  return lines.map((line) => {
+    const next = nextFence(open, line);
+    const code = open !== null || next !== null;
+    open = next;
+    return code;
+  });
+}
 
 function lineStartAt(value: string, index: number) {
   return index <= 0 ? 0 : value.lastIndexOf('\n', index - 1) + 1;
@@ -20,11 +44,9 @@ function lineEndAt(value: string, index: number) {
 
 /** True if `index` is inside a ``` or ~~~ code block, where lists are left alone. */
 function inCodeBlock(value: string, index: number) {
-  let open = false;
-  for (const line of value.slice(0, lineStartAt(value, index)).split('\n')) {
-    if (FENCE.test(line)) open = !open;
-  }
-  return open;
+  let open: Fence = null;
+  for (const line of value.slice(0, lineStartAt(value, index)).split('\n')) open = nextFence(open, line);
+  return open !== null;
 }
 
 /** After a typed space: turns a "- " or "* " at the start of the caret's line into a bullet. */
@@ -60,14 +82,15 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
   return { start: from, end: to, text, caret: from + text.length };
 }
 
-/** Turns composer bullets back into Markdown list items, outside code blocks. */
+/**
+ * Turns composer bullets back into Markdown list items, outside code blocks. An unfinished last item
+ * (the "• " or "2. " that Enter leaves behind) is dropped. Call it before trimming, while the space after the marker is still there.
+ */
 export function toMarkdownLists(text: string): string {
-  if (!text.includes(COMPOSER_BULLET)) return text;
-  let open = false;
-  return text.split('\n').map((line) => {
-    if (FENCE.test(line)) open = !open;
-    return open ? line : line.replace(/^([ \t]*)•[ \t]/, '$1- ');
-  }).join('\n');
+  const lines = text.split('\n');
+  const code = codeLines(lines);
+  while (lines.length > 0 && !code[lines.length - 1] && (!lines[lines.length - 1].trim() || EMPTY_ITEM.test(lines[lines.length - 1]))) lines.pop();
+  return lines.map((line, index) => (code[index] ? line : line.replace(/^([ \t]*)•[ \t]/, '$1- '))).join('\n');
 }
 
 /** Applies an edit so that it can be undone with Ctrl+Z and reaches the composer's input handler. */

@@ -78,3 +78,25 @@ test('Enter key handling: modifiers keep their meaning and an IME never sends a 
   assert.deepEqual(keydown('• 中文', { isComposing: true }), { handled: true, prevented: false }, 'the IME keeps the key; nothing is sent');
   assert.deepEqual(keydown('• one', { key: 'a' }), { handled: false, prevented: false });
 });
+
+test('code blocks follow CommonMark fences: only the same character and length closes them', () => {
+  const longFence = '````markdown\n```js\n• keep this unchanged\n```\n````\n• one';
+  assert.equal(toMarkdownLists(longFence), '````markdown\n```js\n• keep this unchanged\n```\n````\n- one');
+  assert.equal(toMarkdownLists('~~~\n```\n• kept\n~~~\n• one'), '~~~\n```\n• kept\n~~~\n- one');
+  assert.equal(toMarkdownLists('```inline``` is not a fence\n• one'), '```inline``` is not a fence\n- one');
+  assert.equal(toMarkdownLists('```\n• open block, never closed'), '```\n• open block, never closed');
+  assert.equal(typedSpace('````\n```\n- '), null, 'still inside the outer block');
+  assert.equal(enter('````\n```\n• code'), null, 'still inside the outer block');
+  assert.equal(enter('````\n```\n````\n• one'), '````\n```\n````\n• one\n• |', 'after the block closes');
+});
+
+test('an unfinished last item is dropped when the message is sent', () => {
+  const send = (text) => toMarkdownLists(text).trim();
+  assert.equal(send('• first\n• '), '- first');
+  assert.equal(send('1. first\n2. '), '1. first');
+  assert.equal(send('- first\n- \n\n'), '- first');
+  assert.equal(send('intro\n• a\n•\n• '), 'intro\n- a');
+  assert.equal(send('• '), '', 'an empty list is an empty message');
+  assert.equal(send('first\n-'), 'first\n-', 'a lone "-" typed without a space is left alone');
+  assert.equal(send('```\n- '), '```\n-', 'code blocks are left alone');
+});
