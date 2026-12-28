@@ -68,14 +68,18 @@ export function createAgent({
   tickMs = 30_000, pollMs = 1000, localGraceMs = 5 * 60_000, drainMs = 600_000, stopWaitMs = 120_000, releaseWaitMs = 2 * 60_000,
   mono = () => performance.now(), now = () => new Date(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
+  const mine = persisted.host === host;
   const s = {
     decision: 'unknown',
-    // The holder this server saw last. Only used when storage is unreachable.
-    holder: persisted.host === host ? (persisted.holder ?? null) : null,
-    epoch: null,
+    // The holder and epoch this server saw last. Only used when storage is unreachable.
+    holder: mine ? (persisted.holder ?? null) : null,
+    epoch: mine && Number.isInteger(persisted.epoch) ? persisted.epoch : null,
+    // The epoch this server's data is current for (it served in it, and has not released it or stepped
+    // down). Only then may it serve without storage.
+    dataEpoch: mine && Number.isInteger(persisted.dataEpoch) ? persisted.dataEpoch : null,
     readyEpoch: null,
     message: 'Starting.',
-    lastRequest: persisted.host === host ? (persisted.lastRequest ?? null) : null,
+    lastRequest: mine ? (persisted.lastRequest ?? null) : null,
   };
   let seenEtag = null;
   let etagSince = mono();
@@ -143,8 +147,8 @@ export function createAgent({
     }
   }
 
-  async function runSnapshot(epoch, force) {
-    await snapshot({ force, epoch, confirm: () => confirmHolder(epoch) });
+  async function runSnapshot(epoch, force, expectLatest) {
+    await snapshot({ force, epoch, confirm: () => confirmHolder(epoch), ...(expectLatest ? { expectLatest } : {}) });
   }
 
   function maybeSnapshot(epoch) {
@@ -171,9 +175,10 @@ export function createAgent({
         return false;
       }
       // Publish the restored data as this server's, so a later takeover restores from here, not from the old holder.
+      // If the old holder published a newer snapshot meanwhile, this fails and the next tick restores that one.
       await snapRunning;
       try {
-        await runSnapshot(lease.epoch, true);
+        await runSnapshot(lease.epoch, true, latest.id);
       } catch (err) {
         say(`Restored, but the first snapshot failed; retrying before serving: ${err.message}`);
         return false;
@@ -187,6 +192,7 @@ export function createAgent({
 
   async function asHolder({ lease, etag }) {
     if (lease.released) {
+      s.dataEpoch = null;
       setDecision('standby', `Released the lease (epoch ${lease.epoch}); waiting for the other server to take over.`);
       // A running standby takes a released lease within a tick, so don't wait the full takeover time.
       const waitMs = Math.min(takeoverMs, releaseWaitMs);
@@ -197,6 +203,10 @@ export function createAgent({
     }
     if (s.readyEpoch !== lease.epoch && !(await prepare(lease))) return false;
     if (s.decision !== 'serve') setDecision('serve', `Serving: this server holds the lease (epoch ${lease.epoch}).`);
+    if (s.dataEpoch !== lease.epoch) {
+      s.dataEpoch = lease.epoch;
+      save();
+    }
 
     const local = await checkLocal();
     if (local.ok) localOkAt = mono();
@@ -221,6 +231,7 @@ export function createAgent({
         `Changes made here after this server's last snapshot are not on ${lease.holder}.`);
     }
     s.readyEpoch = null;
+    s.dataEpoch = null;
     if (lease.released) {
       s.decision = 'standby';
       return acquire(lease, etag, `${lease.holder} released the lease; taking over.`);
@@ -251,15 +262,18 @@ export function createAgent({
       const local = await checkLocal();
       if (local.ok) localOkAt = mono();
       if (mono() - localOkAt > localGraceMs + takeoverMs) {
+        // Never serve again without storage: only a successful read of the lease can show it is still ours.
+        s.dataEpoch = null;
         setDecision('standby', `Cannot read the lease and the app here has not been healthy for ${minutes(mono() - localOkAt)}; ` +
           'the other server may have taken over, so stopping the app here.');
       }
       return;
     }
-    // Storage is the referee, so without it nothing moves, with one exception: when this server held
-    // the lease last and nothing answers the public URL for twice the takeover time, serve rather than
-    // leave both servers down. If the other server took over meanwhile, it answers the public URL.
-    if (s.holder !== host || mono() - storageDownSince < 2 * takeoverMs) return;
+    // Storage is the referee, so without it nothing moves, with one exception: when this server served
+    // last for the epoch it saw last (and has not released it or stepped down), and nothing answers the
+    // public URL for twice the takeover time, serve rather than leave both servers down. If the other
+    // server took over meanwhile, it answers the public URL.
+    if (s.holder !== host || s.epoch === null || s.dataEpoch !== s.epoch || mono() - storageDownSince < 2 * takeoverMs) return;
     publicBad = (await publicHealthy()) ? 0 : publicBad + 1;
     if (publicBad >= PUBLIC_FAILURES) {
       setDecision('serve', `Storage has been unreachable for ${minutes(mono() - storageDownSince)}, this server held the lease last, and the public URL is down; serving with the data on this server.`);
@@ -338,6 +352,9 @@ export function createAgent({
     }
     cur = await readLease(store);
     if (!cur || cur.lease.holder !== host || cur.lease.epoch !== epoch) throw new GuardError('The lease changed during the handover.');
+    // Cleared before the release, so an agent restarted after it never serves this epoch offline.
+    s.dataEpoch = null;
+    save();
     seenEtag = await writeLease(store, { ...cur.lease, released: true, releasedAt: now().toISOString() }, cur.etag);
     etagSince = mono();
     s.readyEpoch = null;

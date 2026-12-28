@@ -361,9 +361,12 @@ but skip the health check, because the app is meant to be stopped.
 - A holder that can't reach storage keeps serving while its app is healthy. The standby
   doesn't take over while the public URL is healthy. If the holder's app is also unhealthy
   for 5 minutes plus `FAILOVER_TAKEOVER_MINUTES`, the holder stops its app, because the
-  standby may have taken over. A server that starts while storage is unreachable waits two
-  takeover periods before serving, and only if it was the last holder and the public URL is
-  down.
+  standby may have taken over, and it doesn't serve again until it can read the lease.
+- A server that starts while storage is unreachable serves only if it was serving when it
+  last read the lease (not after a handover, a step-down or an unfinished restore), after
+  two takeover periods, and only while the public URL is down.
+- Snapshots carry the lease epoch, and `latest.json` is replaced only if nobody published in
+  the meantime, so a server that lost the lease can't overwrite the new holder's snapshot.
 - If restoring a snapshot keeps failing, the server keeps retrying and doesn't serve or
   renew the lease, so the other server can take it back.
 - The servers must have different computer names; the lease records the holder by name.

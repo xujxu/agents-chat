@@ -216,6 +216,7 @@ async function main(argv) {
 
   if (command === 'snapshot') {
     let epoch;
+    let confirm;
     if (config.role === 'auto') {
       // Only the lease holder publishes snapshots; one from the standby would be restored at the next takeover.
       const cur = await readLease(store);
@@ -223,6 +224,17 @@ async function main(argv) {
         throw new GuardError(`${cur.lease.holder} holds the lease, so this server must not upload snapshots.`);
       }
       epoch = cur?.lease.epoch;
+      if (cur && readJson(paths.stateFile)?.dataEpoch !== epoch) {
+        throw new GuardError('This server holds the lease but is not serving yet (restoring), so its data is not current. See "failover.ps1 status".');
+      }
+      if (cur) {
+        confirm = async () => {
+          const now = await readLease(store);
+          if (!now || now.lease.holder !== host || now.lease.epoch !== epoch || now.lease.released) {
+            throw new GuardError('This server no longer holds the lease, so the snapshot was not published.');
+          }
+        };
+      }
     }
     await takeSnapshot({
       store,
@@ -230,6 +242,7 @@ async function main(argv) {
       workDir: paths.workDir,
       host,
       epoch,
+      confirm,
       takeOver: values['take-over'] || config.role === 'auto',
       force: values.force,
       keepDays: config.keepDays,
@@ -278,8 +291,8 @@ async function runAgent({ paths, config, store, host, log, parentPid }) {
         isServiceRunning: async () => (await localHealth(paths.port)).listening,
       });
     },
-    snapshot: ({ force, epoch, confirm }) => takeSnapshot({
-      store, dataDir: paths.dataDir, workDir: paths.workDir, host, takeOver: true, force, epoch, confirm,
+    snapshot: ({ force, epoch, confirm, expectLatest }) => takeSnapshot({
+      store, dataDir: paths.dataDir, workDir: paths.workDir, host, takeOver: true, force, epoch, confirm, expectLatest,
       keepDays: config.keepDays, keepCount: config.keepCount, log,
     }),
     persisted,
