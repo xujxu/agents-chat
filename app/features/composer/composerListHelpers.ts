@@ -10,7 +10,7 @@ const LIST_ITEM = /^([ \t]*)(•|[-*]|(\d{1,9})([.)]))[ \t]/;
 const FENCE = /^[ \t]*(```|~~~)/;
 
 function lineStartAt(value: string, index: number) {
-  return value.lastIndexOf('\n', index - 1) + 1;
+  return index <= 0 ? 0 : value.lastIndexOf('\n', index - 1) + 1;
 }
 
 function lineEndAt(value: string, index: number) {
@@ -85,10 +85,12 @@ export function applyComposerEdit(el: HTMLTextAreaElement, edit: ComposerEdit) {
 
 /** Composer keydown: handles Enter on a list line. Returns true if the key was handled. */
 export function handleComposerListEnter(event: { key: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; nativeEvent: { isComposing?: boolean }; currentTarget: HTMLTextAreaElement; preventDefault(): void }) {
-  if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return false;
+  if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
   const el = event.currentTarget;
   const edit = listEnter(el.value, el.selectionStart ?? 0, el.selectionEnd ?? 0);
   if (!edit) return false;
+  // An IME (phone keyboard, CJK input) still owns this Enter: leave it to the IME, but never send a half-typed list.
+  if (event.nativeEvent.isComposing) return true;
   event.preventDefault();
   applyComposerEdit(el, edit);
   return true;

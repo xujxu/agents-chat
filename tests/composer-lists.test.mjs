@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, listEnter, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, handleComposerListEnter, listEnter, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
   const edit = listEnter(value, selStart, selEnd);
@@ -58,4 +58,23 @@ test('bullets are sent as Markdown list items', () => {
   assert.equal(toMarkdownLists('intro\n• one\n  • two\n\nafter • not a bullet'), 'intro\n- one\n  - two\n\nafter • not a bullet');
   assert.equal(toMarkdownLists('```\n• kept\n```\n• one'), '```\n• kept\n```\n- one');
   assert.equal(toMarkdownLists('no bullets'), 'no bullets');
+});
+
+test('Enter key handling: modifiers keep their meaning and an IME never sends a half-typed list', () => {
+  const keydown = (value, keys = {}) => {
+    let prevented = false;
+    const handled = handleComposerListEnter({
+      key: 'Enter', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, ...keys,
+      nativeEvent: { isComposing: Boolean(keys.isComposing) },
+      currentTarget: { value, selectionStart: value.length, selectionEnd: value.length },
+      preventDefault: () => { prevented = true; },
+    });
+    return { handled, prevented };
+  };
+  for (const modifier of ['shiftKey', 'ctrlKey', 'metaKey', 'altKey']) {
+    assert.deepEqual(keydown('• one', { [modifier]: true }), { handled: false, prevented: false }, modifier);
+  }
+  assert.deepEqual(keydown('plain text', { isComposing: true }), { handled: false, prevented: false });
+  assert.deepEqual(keydown('• 中文', { isComposing: true }), { handled: true, prevented: false }, 'the IME keeps the key; nothing is sent');
+  assert.deepEqual(keydown('• one', { key: 'a' }), { handled: false, prevented: false });
 });
