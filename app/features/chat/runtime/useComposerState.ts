@@ -4,6 +4,7 @@ import { startTransition, useCallback, useEffect, useRef, useState } from 'react
 import type { ClipboardEvent, DragEvent } from 'react';
 import type { ChatAttachment } from '../../composer/attachmentTypes';
 import { filesToAttachments } from '../../composer/attachmentHelpers';
+import { toMarkdownLists } from '../../composer/composerListHelpers';
 import { STORAGE_CHAT_INPUT } from './sessionPersistence';
 
 const TYPING_IDLE_MS = 1000;
@@ -217,7 +218,7 @@ export function useComposerState() {
 
   function prepareSubmission() {
     const revision = inputRevisionRef.current;
-    let text = (inputRef.current || composerRef.current?.value || '').trim();
+    let text = toMarkdownLists((inputRef.current || composerRef.current?.value || '').trim());
     for (const { text: linkText, href } of pastedLinksRef.current) {
       const index = text.indexOf(linkText);
       if (index !== -1) text = `${text.slice(0, index)}[${linkText}](${href})${text.slice(index + linkText.length)}`;

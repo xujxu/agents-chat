@@ -5,6 +5,7 @@ import type { Agent } from '../../agents/agentTypes';
 import type { ChatAttachment } from '../attachmentTypes';
 import type { SlashCommand } from '../slashCommandTypes';
 import { ATTACHMENT_ACCEPT } from '../attachmentHelpers';
+import { handleComposerBulletInput, handleComposerListEnter } from '../composerListHelpers';
 import { AttachmentList } from './AttachmentList';
 import { SlashCommandPalette } from './SlashCommandPalette';
 import { FollowupQueueTray } from './FollowupQueueTray';
@@ -150,11 +151,18 @@ export function ChatComposer({
                 className="composerTextarea"
                 defaultValue={input}
                 onPaste={onPaste}
-                onKeyDown={onKeyDown}
+                onKeyDown={(event) => {
+                  // Open @mention / slash palettes own Enter; otherwise Enter inside a list continues it.
+                  if (mentionAgents.length === 0 && slashCommands.length === 0 && handleComposerListEnter(event)) return;
+                  onKeyDown(event);
+                }}
                 placeholder={placeholder}
                 rows={1}
                 spellCheck={false}
-                onInput={onInput}
+                onInput={(event) => {
+                  handleComposerBulletInput(event.currentTarget, event.nativeEvent as InputEvent);
+                  onInput();
+                }}
               />
             </div>
             <div className="composerToolbar">
