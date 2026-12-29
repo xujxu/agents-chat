@@ -180,6 +180,8 @@ state 's.lastResult.message' | grep -q 'left the service stopped and disabled' |
 if systemctl is-active --quiet agents-chat; then fail "the rollback started a release that would serve without the lease"; fi
 if systemctl is-enabled --quiet agents-chat; then fail "the rollback should disable the service"; fi
 mv "$T/supervisor.current" "$v4dir/scripts/service-supervisor.mjs"
+# Only a successful deploy prunes releases; drop the one this failed update staged, for the retention check below.
+for r in "$ROOT"/releases/*; do [[ "$(cat "$r/REVISION")" == "$UNHEALTHY" ]] && rm -rf "$r"; done
 
 step "8d. back to FAILOVER_ROLE=off: server.js runs directly again"
 cp "$T/env.before-failover" "$envf"

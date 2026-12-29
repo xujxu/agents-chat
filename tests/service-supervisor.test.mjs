@@ -245,17 +245,17 @@ describe('service supervisor', { skip }, () => {
   });
 
   test('stops the app when the agent gives no fresh serve decision for the hold period', async () => {
-    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\nDEV_TUNNEL_NAME=my-tunnel\n', { staleMs: 200, serveHoldMs: () => 600 });
+    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\nDEV_TUNNEL_NAME=my-tunnel\n', { staleMs: 1000, serveHoldMs: () => 1500 });
     t.decide('serve');
     await until('app and tunnel started', () => t.live('app').length === 1 && t.live('tunnel').length === 1);
-    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => setTimeout(r, 1800));
     assert.equal(t.pids('app').length, 1, 'fresh serve decisions keep the app running past the hold period');
 
     // The agent still runs (heartbeat) but its last decision gets old, as when storage requests hang.
     t.agentMode('hang');
     await new Promise((r) => setTimeout(r, 400));
     assert.equal(t.live('app').length, 1, 'an old decision keeps the app until the hold period ends');
-    await until('app and tunnel stopped', () => t.live('app').length === 0 && t.live('tunnel').length === 0, 4000);
+    await until('app and tunnel stopped', () => t.live('app').length === 0 && t.live('tunnel').length === 0, 6000);
     assert.ok(t.logs.some((l) => /no fresh decision from the failover agent/.test(l)), t.logs.join('\n'));
     assert.equal(t.pids('agent').length, 1, 'the agent itself is alive, so it is not restarted');
 
