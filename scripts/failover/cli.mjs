@@ -13,12 +13,13 @@ import { fileURLToPath } from 'node:url';
 import { azTokenProvider, createBlobStore } from './blob.mjs';
 import { ConfigError, loadConfig, readEnvFile, resolvePaths } from './config.mjs';
 import { claimLease, createAgent, readLease } from './lease.mjs';
+import { planDisable, planEnable, readHosts, recordHost, setRoleInEnvFile, waitSettled, writeFileAtomic } from './rollout.mjs';
 import { GuardError, listSnapshots, readLatest, restoreSnapshot, takeSnapshot } from './snapshots.mjs';
 
 const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const TICK_MS = 30_000;
-const COMMANDS = ['snapshot', 'restore', 'list', 'status', 'claim', 'handover', 'takeover', 'agent'];
+const COMMANDS = ['snapshot', 'restore', 'list', 'status', 'claim', 'handover', 'takeover', 'agent', 'enable-auto', 'disable-auto'];
 const USAGE = `Usage: scripts/failover.ps1 <command> [options]
 
   snapshot   Upload a snapshot of the databases now (skipped when nothing changed).
@@ -33,14 +34,25 @@ Automatic failover (FAILOVER_ROLE=auto):
              snapshot and release the lease, so the standby takes over.
   takeover   On the standby: take the lease now. Refused while the primary answers the
              public URL, unless --force.
+  enable-auto   Turn automatic failover on here: run it on the primary first, then on the
+                standby. Updates this server, then claims the lease (primary) or checks
+                that the primary renews it (standby), sets FAILOVER_ROLE=auto and waits
+                until this server serves or stands by. Elevated PowerShell only.
+  disable-auto  Turn it off here: on the standby first (stops and disables its task, sets
+                FAILOVER_ROLE=off), then on the primary (FAILOVER_ROLE=backup; it keeps
+                serving). Elevated PowerShell only.
 
-Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver, -DrainSeconds):
+Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver, -DrainSeconds, -SkipUpdate):
   --project-dir <dir>  Deployment root that contains shared/ (default: the root this script
                        was deployed into), or a plain checkout.
   --snapshot <id>      restore: a specific snapshot id (default: the latest).
   --dry-run            restore: download and verify only; change nothing.
   --force              snapshot: upload even when nothing changed.
                        takeover: take the lease even though the primary looks healthy.
+                       enable-auto: become the primary although the latest snapshot came
+                       from another server. disable-auto: turn the primary off although
+                       another server still has auto on.
+  -SkipUpdate          enable-auto: don't run update.ps1 first.
   --drain-seconds <n>  handover: how long to wait for running replies (default 600).
   --take-over          snapshot: upload even though the latest snapshot came from another
                        server (use once after this server became the primary).
@@ -98,24 +110,9 @@ function readJson(file) {
   }
 }
 
-// The watchdog reads this file every few seconds; write a temp file and rename it into place.
 function writeJsonAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
-  for (let i = 0; ; i++) {
-    try {
-      fs.renameSync(tmp, file);
-      return;
-    } catch (err) {
-      // Windows refuses the rename while a reader has the file open; that lasts milliseconds.
-      if (i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) {
-        fs.rmSync(tmp, { force: true });
-        throw err;
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
+  writeFileAtomic(file, JSON.stringify(value, null, 2));
 }
 
 function processAlive(pid) {
@@ -161,6 +158,10 @@ async function main(argv) {
       'drain-seconds': { type: 'string' },
       'parent-pid': { type: 'string' },
       scheduled: { type: 'boolean', default: false },
+      // enable-auto and disable-auto run in phases; scripts/failover.ps1 runs elevated steps in between.
+      phase: { type: 'string' },
+      as: { type: 'string' },
+      'skip-update': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -195,6 +196,9 @@ async function main(argv) {
     return 0;
   }
 
+  if (command === 'enable-auto' || command === 'disable-auto') {
+    return rollout({ command, values, paths, config, env: readEnvFile(paths.envFile), store, host });
+  }
   if (command === 'agent') return runAgent({ paths, config, store, host, log, parentPid: Number(values['parent-pid']) || null });
   if (command === 'status') return showStatus({ paths, config, store, host });
   if (command === 'claim') {
@@ -361,6 +365,98 @@ async function sendRequest({ paths, action, force, drainSeconds }) {
   throw new Error('Timed out waiting for the failover agent. See logs\\failover.log.');
 }
 
+// enable-auto / disable-auto, one phase per run (see rollout.mjs). scripts/failover/rollout.ps1 shows each
+// line of output, except the last, which is JSON for it (messages never start with "{").
+async function rollout({ command, values, paths, config, env, store, host }) {
+  const say = (s) => process.stdout.write(`${s}\n`);
+  const reply = (obj) => {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+    return 0;
+  };
+  const { phase, as } = values;
+  if (!['check', 'apply', 'wait'].includes(phase)) throw new ConfigError(`Run "failover.ps1 ${command}" from an elevated PowerShell.`);
+  if (phase !== 'check' && !['primary', 'standby'].includes(as)) throw new ConfigError('--as must be primary or standby.');
+  if (phase !== 'wait' && deployLockHeld(paths.deployLock)) throw new GuardError('A deployment is running (deploy.lock is held). Retry when it finishes.');
+  const localOk = async () => (await localHealth(paths.port)).ok;
+  const publicOk = async () => {
+    try {
+      return Boolean(config.publicUrl) && (await publicHealth(config.publicUrl));
+    } catch {
+      return false;
+    }
+  };
+  const setRole = async (role) => {
+    // Recorded first: if the .env.local change then fails, the other server errs on the safe side.
+    await recordHost(store, host, role);
+    const { changed, backup } = setRoleInEnvFile(paths.envFile, role);
+    say(changed ? `Set FAILOVER_ROLE=${role} in ${paths.envFile} (the old file is ${backup}).` : `FAILOVER_ROLE=${role} was already set.`);
+  };
+  const settle = async (want) => {
+    const message = await waitSettled({
+      want, since: Date.now(), agentState: () => liveAgentState(paths), localHealth: () => localHealth(paths.port), publicOk,
+    });
+    say(message);
+    return reply({ ok: true });
+  };
+
+  if (phase === 'wait') {
+    if (command === 'disable-auto' && as === 'standby') return reply({ ok: true });
+    return settle(command === 'disable-auto' ? 'primary-off' : as);
+  }
+
+  if (command === 'enable-auto') {
+    const plan = await planEnable({ store, host, env, force: values.force, localOk, publicOk, quick: phase !== 'check', progress: say });
+    if (phase === 'check') {
+      say(plan.as === 'primary'
+        ? `This server (${host}) ${plan.claim ? 'claims the lease and becomes' : 'holds the lease and stays'} the primary.`
+        : `This server (${host}) becomes the standby; ${plan.holder} holds the lease and serves.`);
+      return reply({ ...plan, root: paths.root, port: paths.port });
+    }
+    if (plan.as !== as) throw new GuardError(`The lease changed after the check (this server would now be the ${plan.as}). Run enable-auto again.`);
+    // Without the update first, the release that runs here must already support automatic failover.
+    if (as === 'primary' || values['skip-update']) {
+      const scripts = paths.deployLock ? path.join(paths.root, 'current', 'scripts') : path.join(paths.root, 'scripts');
+      if (!fs.existsSync(path.join(scripts, 'failover', 'lease.mjs'))) {
+        throw new GuardError(`The release in ${scripts} has no automatic failover. Run enable-auto without -SkipUpdate.`);
+      }
+    }
+    if (plan.claim) {
+      const { status, lease } = await claimLease({ store, host });
+      say(status === 'held' ? `This server already holds the lease (epoch ${lease.epoch}).` : 'This server now holds the lease (epoch 1).');
+    }
+    await setRole('auto');
+    return reply({ as });
+  }
+
+  if (phase === 'check' || as === 'primary') {
+    const plan = await planDisable({ store, host, role: config.role, force: values.force });
+    if (phase === 'apply') {
+      if (plan.as !== 'primary') throw new GuardError('This server no longer holds the lease. Run disable-auto again.');
+      await setRole('backup');
+      return reply({ as });
+    }
+    say(plan.as === 'none' ? `FAILOVER_ROLE is ${config.role} here, not auto; nothing to do.`
+      : plan.as === 'primary' ? `This server (${host}) holds the lease: FAILOVER_ROLE becomes backup, and the app keeps serving here.`
+        : `This server (${host}) is the standby: its task is stopped and disabled, and FAILOVER_ROLE becomes off.`);
+    return reply({ ...plan, root: paths.root, port: paths.port });
+  }
+  // scripts/failover.ps1 stopped the task; the agent exits within a second of its watchdog.
+  const until = Date.now() + 30_000;
+  while (liveAgentState(paths) || (await localHealth(paths.port)).listening) {
+    if (Date.now() > until) {
+      throw new GuardError(`The failover agent or the app still runs here, so FAILOVER_ROLE was not changed. Stop the task's processes, then run disable-auto again.`);
+    }
+    await sleep(1000);
+  }
+  const cur = await readLease(store);
+  if (cur?.lease.holder === host && !cur.lease.released) {
+    throw new GuardError('This server took the lease just before its task stopped, so it is not serving now. ' +
+      'To serve again, run restart.ps1 here (FAILOVER_ROLE is still auto). Run disable-auto on the other server first.');
+  }
+  await setRole('off');
+  return reply({ as });
+}
+
 async function showStatus({ paths, config, store, host }) {
   const out = (s) => process.stdout.write(`${s}\n`);
   out(`This server:     ${host} (FAILOVER_ROLE=${config.role})`);
@@ -374,6 +470,8 @@ async function showStatus({ paths, config, store, host }) {
     }
     const latest = await readLatest(store);
     out(`Latest snapshot: ${latest ? `${latest.id} from ${latest.host}` : 'none'}`);
+    const hosts = await readHosts(store);
+    if (hosts.length) out(`Servers:         ${hosts.map((r) => `${r.host} ${r.role} (since ${r.at})`).join(', ')}`);
   } catch (err) {
     out(`Storage:         ${err.message}`);
   }

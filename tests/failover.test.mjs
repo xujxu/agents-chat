@@ -11,6 +11,7 @@ import Database from 'better-sqlite3';
 import { ConflictError, createBlobStore } from '../scripts/failover/blob.mjs';
 import { ConfigError, loadConfig, parseEnvFile, resolvePaths } from '../scripts/failover/config.mjs';
 import { claimLease, createAgent, readLease, writeLease } from '../scripts/failover/lease.mjs';
+import { planDisable, planEnable, readHosts, recordHost, setEnvValue, setRoleInEnvFile, waitSettled } from '../scripts/failover/rollout.mjs';
 import { GuardError, listSnapshots, pruneSnapshots, restoreSnapshot, snapshotId, takeSnapshot } from '../scripts/failover/snapshots.mjs';
 
 // A small stand-in for Azure Blob Storage: PUT/GET/DELETE blobs (with ETags and conditional PUT) and a paged List Blobs.
@@ -1041,3 +1042,125 @@ function cutOff(store) {
   }
   return view;
 }
+
+describe('enable-auto and disable-auto', () => {
+  const ENV = { FAILOVER_STORAGE_ACCOUNT: 'acct', DEV_TUNNEL_URL: 'https://x.devtunnels.ms' };
+  const yes = async () => true;
+  const no = async () => false;
+
+  test('setEnvValue replaces every active line for the key and keeps everything else', () => {
+    const text = '# FAILOVER_ROLE=off\r\nA=1\r\nFAILOVER_ROLE=backup\r\n FAILOVER_ROLE = off \r\nB=2\r\n';
+    assert.equal(setEnvValue(text, 'FAILOVER_ROLE', 'auto'), '# FAILOVER_ROLE=off\r\nA=1\r\nFAILOVER_ROLE=auto\r\nFAILOVER_ROLE=auto\r\nB=2\r\n');
+    assert.equal(parseEnvFile(setEnvValue(text, 'FAILOVER_ROLE', 'auto')).FAILOVER_ROLE, 'auto');
+    assert.equal(setEnvValue('A=1', 'FAILOVER_ROLE', 'auto'), 'A=1\nFAILOVER_ROLE=auto\n');
+    assert.equal(setEnvValue('A=1\r\n', 'FAILOVER_ROLE', 'auto'), 'A=1\r\nFAILOVER_ROLE=auto\r\n');
+    assert.equal(setEnvValue('', 'FAILOVER_ROLE', 'off'), 'FAILOVER_ROLE=off\n');
+  });
+
+  test('setRoleInEnvFile backs up the old file only when the role changes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'failover-env-'));
+    try {
+      const file = path.join(dir, '.env.local');
+      fs.writeFileSync(file, 'SECRET=x\r\nFAILOVER_ROLE=backup\r\n');
+      const first = setRoleInEnvFile(file, 'auto', { now: new Date(Date.UTC(2026, 0, 2, 3, 4, 5)) });
+      assert.equal(first.changed, true);
+      assert.equal(path.basename(first.backup), '.env.local.bak-20260102-030405');
+      assert.equal(fs.readFileSync(first.backup, 'utf8'), 'SECRET=x\r\nFAILOVER_ROLE=backup\r\n');
+      assert.equal(fs.readFileSync(file, 'utf8'), 'SECRET=x\r\nFAILOVER_ROLE=auto\r\n');
+      assert.deepEqual(setRoleInEnvFile(file, 'auto'), { changed: false, backup: null });
+      assert.equal(fs.readdirSync(dir).length, 2);
+      assert.throws(() => setRoleInEnvFile(path.join(dir, 'missing'), 'auto'), GuardError);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the first server becomes the primary, unless its app is down or another server has newer data', async () => {
+    const store = memoryStore();
+    assert.deepEqual(await planEnable({ store, host: 'A', env: ENV, localOk: yes, publicOk: no }), { as: 'primary', claim: true });
+    await assert.rejects(planEnable({ store, host: 'A', env: ENV, localOk: no, publicOk: yes }), /app on this server is not healthy/);
+    await assert.rejects(planEnable({ store, host: 'A', env: { FAILOVER_STORAGE_ACCOUNT: 'acct' }, localOk: yes, publicOk: yes }), ConfigError);
+
+    const id = snapshotId(new Date(Date.UTC(2026, 0, 1)));
+    await store.put('latest.json', Buffer.from(JSON.stringify({ format: 1, id, host: 'B', createdAt: '2026-01-01T00:00:00Z',
+      files: [{ name: 'chats.db', blob: `snapshots/${id}/chats.db.gz`, size: 1, sha256: '0'.repeat(64) }] })), 'application/json');
+    await assert.rejects(planEnable({ store, host: 'A', env: ENV, localOk: yes, publicOk: yes }), /came from B, so B may have newer data.*add -Force/);
+    assert.equal((await planEnable({ store, host: 'A', env: ENV, force: true, localOk: yes, publicOk: yes })).as, 'primary');
+
+    // Once A holds the lease, re-running it there keeps A the primary (no claim), even with B's snapshot latest.
+    await claimLease({ store, host: 'A' });
+    assert.deepEqual(await planEnable({ store, host: 'A', env: ENV, localOk: yes, publicOk: yes }), { as: 'primary', claim: false });
+  });
+
+  test('the second server becomes the standby only while the holder serves and renews the lease', async () => {
+    const c = cluster();
+    const a = c.add('A');
+    await claimLease({ store: c.store, host: 'A' });
+    await a.tick();
+    assert.equal(a.decision(), 'serve');
+    // sleep() runs A's agent, so A renews the lease while B watches it.
+    const opts = { store: c.store, host: 'B', env: ENV, localOk: no, publicOk: yes, pollMs: 5000, renewWaitMs: 90_000,
+      mono: () => c.t, sleep: (ms) => c.run(ms) };
+    assert.deepEqual(await planEnable(opts), { as: 'standby', holder: 'A' });
+
+    await assert.rejects(planEnable({ ...opts, publicOk: no }), /public URL is not healthy/);
+
+    // A on another role (or its task stopped): the lease is not renewed.
+    a.dead = true;
+    await assert.rejects(planEnable(opts), /did not renew it within 90 seconds.*enable-auto" on A first/);
+    assert.deepEqual(await planEnable({ ...opts, quick: true }), { as: 'standby', holder: 'A' });
+
+    // A handover in progress.
+    await writeLease(c.store, { ...c.lease(), released: true }, c.store.blobs.get('lease.json').etag);
+    await assert.rejects(planEnable(opts), /released the lease/);
+    await assert.rejects(planEnable({ ...opts, host: 'A', localOk: yes }), /released the lease/);
+  });
+
+  test('the standby stops first: the holder refuses while another server still records auto', async () => {
+    const store = memoryStore();
+    assert.deepEqual(await planDisable({ store, host: 'A', role: 'backup' }), { as: 'none' });
+    assert.deepEqual(await planDisable({ store, host: 'A', role: 'auto' }), { as: 'standby', holder: null });
+    await claimLease({ store, host: 'A' });
+    assert.deepEqual(await planDisable({ store, host: 'B', role: 'auto' }), { as: 'standby', holder: 'A' });
+
+    await recordHost(store, 'A', 'auto');
+    await recordHost(store, 'B', 'auto');
+    await assert.rejects(planDisable({ store, host: 'A', role: 'auto' }), /B may still have automatic failover on.*disable-auto" there first/);
+    assert.deepEqual(await planDisable({ store, host: 'A', role: 'auto', force: true }), { as: 'primary' });
+    await recordHost(store, 'B', 'off');
+    assert.deepEqual(await planDisable({ store, host: 'A', role: 'auto' }), { as: 'primary' });
+    assert.deepEqual((await readHosts(store)).map((r) => `${r.host}=${r.role}`), ['A=auto', 'B=off']);
+
+    // Set up by hand, before these commands: B has no record, but the lease shows it.
+    const manual = memoryStore();
+    await writeLease(manual, { holder: 'A', epoch: 2, previousHolder: 'B', seq: 0, renewedAt: new Date().toISOString(), released: false });
+    await assert.rejects(planDisable({ store: manual, host: 'A', role: 'auto' }), /B may still have automatic failover on/);
+    await recordHost(manual, 'B', 'off');
+    assert.deepEqual(await planDisable({ store: manual, host: 'A', role: 'auto' }), { as: 'primary' });
+  });
+
+  test('waitSettled waits for the agent, the app and the public URL, and times out with the reason', async () => {
+    let t = 0;
+    const clock = { mono: () => t, sleep: async (ms) => { t += ms; }, pollMs: 1000, waitMs: 10_000 };
+    const since = Date.parse('2026-01-01T00:00:00Z');
+    const state = (decision, at = '2026-01-01T00:00:01Z') => ({ decision, updatedAt: at, message: `agent ${decision}` });
+
+    // An old answer (from before the change) doesn't count; then the app and the public URL must be healthy.
+    let n = 0;
+    const msg = await waitSettled({ ...clock, want: 'primary', since,
+      agentState: () => (n++ < 2 ? state('serve', '2025-12-31T23:59:00Z') : state('serve')),
+      localHealth: async () => ({ listening: true, ok: n > 3 }), publicOk: async () => n > 5 });
+    assert.equal(msg, 'agent serve');
+    assert.ok(n > 5);
+
+    await assert.rejects(waitSettled({ ...clock, want: 'standby', since, agentState: () => state('standby'),
+      localHealth: async () => ({ listening: true, ok: true }), publicOk: yes }), /app here is still running/);
+    assert.equal(await waitSettled({ ...clock, want: 'standby', since, agentState: () => state('standby'),
+      localHealth: async () => ({ listening: false, ok: false }), publicOk: no }), 'agent standby');
+
+    await assert.rejects(waitSettled({ ...clock, want: 'primary-off', since, agentState: () => state('serve'),
+      localHealth: async () => ({ listening: true, ok: true }), publicOk: yes }), /agent is still running/);
+    assert.match(await waitSettled({ ...clock, want: 'primary-off', since, agentState: () => null,
+      localHealth: async () => ({ listening: true, ok: true }), publicOk: yes }), /app keeps running/);
+  });
+});
