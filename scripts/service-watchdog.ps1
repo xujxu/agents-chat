@@ -130,6 +130,8 @@ $script:AutoFailover = $null
 $script:SettingsUnreadable = $false
 $script:LastServeAt = [datetime]::MinValue
 $script:ServeHoldMinutes = 9
+# The last heartbeat read for the running agent, so a state file that can't be read for a moment isn't a hang.
+$script:AgentAliveAt = [datetime]::MinValue
 $AgentStaleMinutes = 5
 $script:AgentProc = $null
 $script:AgentStartedAt = [datetime]::MinValue
@@ -211,6 +213,7 @@ function Update-FailoverAgent {
             -WindowStyle Hidden `
             -PassThru
         $script:AgentStartedAt = Get-Date
+        $script:AgentAliveAt = [datetime]::MinValue
         $null = Write-ServiceLog "Failover agent started. PID=$($script:AgentProc.Id)"
     } catch {
         $null = Write-ServiceLog "Failover agent could not start: $($_.Exception.Message)"
@@ -240,9 +243,10 @@ function Get-FailoverDecision {
     $mine = $state -and ([int]$state.pid -eq $script:AgentProc.Id)
     $now = (Get-Date).ToUniversalTime()
     # A frozen agent: no heartbeat since it started or since its last one.
-    $since = $script:AgentStartedAt.ToUniversalTime()
     $aliveAt = if ($mine) { ConvertTo-UtcTime $state.aliveAt } else { $null }
-    if ($aliveAt -and $aliveAt -gt $since) { $since = $aliveAt }
+    if ($aliveAt -and $aliveAt -gt $script:AgentAliveAt) { $script:AgentAliveAt = $aliveAt }
+    $since = $script:AgentStartedAt.ToUniversalTime()
+    if ($script:AgentAliveAt -gt $since) { $since = $script:AgentAliveAt }
     if ($now -gt $since.AddMinutes($AgentStaleMinutes)) {
         $null = Write-ServiceLog "The failover agent (PID $($script:AgentProc.Id)) has not written a heartbeat for $([int]($now - $since).TotalSeconds) seconds; restarting it."
         # The process object stays, so Update-FailoverAgent restarts it with the usual backoff.

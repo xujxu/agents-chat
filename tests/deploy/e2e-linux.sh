@@ -160,7 +160,7 @@ systemctl restart agents-chat
 sleep 20
 if version > /dev/null 2>&1; then fail "the app serves without the failover lease"; fi
 systemctl is-active --quiet agents-chat || fail "the service should keep running and stand by"
-journalctl -u agents-chat -n 200 --no-pager | grep -q 'Failover role: auto' || fail "the supervisor did not log the auto role"
+journalctl -u agents-chat -n 200 --no-pager | grep 'Failover role: auto' > /dev/null || fail "the supervisor did not log the auto role"
 
 step "8c2. FAILOVER_ROLE=auto: deploy neither switches to nor rolls back onto a release without failover support"
 v4dir=$(readlink -f "$ROOT/current")

@@ -138,6 +138,8 @@ export function supervise({
   let snapshotLastRun = 0;
   let settingsMissing = false;
   let lastServeAt = 0;
+  // The last heartbeat read for the running agent, so a state file that can't be read for a moment isn't a hang.
+  let heartbeat = { pid: null, at: 0 };
 
   const backoff = (d) => Math.min(Math.max(d * 2, restartDelayMs), maxBackoffMs);
 
@@ -179,9 +181,11 @@ export function supervise({
       s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     } catch { /* not written yet */ }
     const mine = s?.pid === agent.pid;
-    // A frozen agent: no heartbeat since it started or since its last one.
+    if (heartbeat.pid !== agent.pid) heartbeat = { pid: agent.pid, at: agent.startedAt };
     const aliveAt = mine ? Date.parse(s.aliveAt) : NaN;
-    const since = Number.isFinite(aliveAt) ? Math.max(aliveAt, agent.startedAt) : agent.startedAt;
+    if (Number.isFinite(aliveAt) && aliveAt > heartbeat.at) heartbeat.at = aliveAt;
+    // A frozen agent: no heartbeat since it started or since its last one.
+    const since = heartbeat.at;
     if (Date.now() - since > staleMs) {
       log(`The failover agent (PID ${agent.pid}) has not written a heartbeat for ${Math.round((Date.now() - since) / 1000)} seconds; restarting it.`);
       await agent.stop();

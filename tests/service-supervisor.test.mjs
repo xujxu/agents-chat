@@ -62,7 +62,8 @@ setInterval(() => {
     try { d = fs.readFileSync(${JSON.stringify(decisionFile)}, 'utf8').trim(); } catch { d = 'unknown'; }
     updatedAt = new Date().toISOString();
   }
-  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ pid: process.pid, decision: d, updatedAt, aliveAt: new Date().toISOString() }));
+  fs.writeFileSync(${JSON.stringify(stateFile + '.tmp')}, JSON.stringify({ pid: process.pid, decision: d, updatedAt, aliveAt: new Date().toISOString() }));
+  fs.renameSync(${JSON.stringify(stateFile + '.tmp')}, ${JSON.stringify(stateFile)});
 }, 20);`);
   const tunnel = script('tunnel', `fs.appendFileSync(${JSON.stringify(path.join(dir, 'tunnel.args'))}, process.argv.slice(2).join(' ') + '\\n');
 setInterval(() => {}, 1000);`);
