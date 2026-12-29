@@ -293,8 +293,8 @@ the standby skip the health check, because the app is meant to be stopped there.
 
 The safety rules in the Windows limitations apply here too: the supervisor restarts a
 failover agent that stops writing its heartbeat, stops the app when no fresh "serve"
-decision arrives, and keeps the last role if `.env.local` can't be read. If the service
-can't read `.env.local` when it starts, it exits and systemd retries. With
+decision arrives, and keeps the last role if `.env.local` can't be read. When the service
+starts and `.env.local` is missing, it waits up to 10 seconds for it. With
 `FAILOVER_ROLE=auto`, `update.sh` and `restore.sh` refuse a release from before Linux
 failover support. A failed update never rolls back onto one: it leaves the service
 stopped and disabled instead. Run `failover.sh enable-auto` to fix that.

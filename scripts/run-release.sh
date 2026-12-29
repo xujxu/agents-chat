@@ -4,18 +4,19 @@
 # service-supervisor.mjs runs the app and the failover agent or scheduled snapshots; otherwise server.js runs directly.
 set -e
 cd "$(dirname "$0")/.."
-# A deployment always has .env.local (deploy checks it), so a missing or unreadable file is a passing problem, such
-# as the file being replaced. Starting server.js then could serve on a standby, so wait, and then let systemd retry.
+# A missing .env.local may be an edit in progress (the failover scripts replace it atomically, editors may not).
 tries=0
-until [ -r .env.local ]; do
+while [ ! -e .env.local ] && [ "$tries" -lt 10 ]; do
   tries=$((tries + 1))
-  if [ "$tries" -gt 10 ]; then
-    echo "run-release.sh: cannot read $(pwd)/.env.local; not starting." >&2
-    exit 1
-  fi
   sleep 1
 done
-role=$(sed -n 's/^[[:space:]]*FAILOVER_ROLE[[:space:]]*=//p' .env.local | tail -n 1 | tr -d "[:space:]\"'" | tr '[:upper:]' '[:lower:]')
+if [ -r .env.local ]; then
+  role=$(sed -n 's/^[[:space:]]*FAILOVER_ROLE[[:space:]]*=//p' .env.local | tail -n 1 | tr -d "[:space:]\"'" | tr '[:upper:]' '[:lower:]')
+else
+  # Still missing, or not readable by the service user: use the role systemd read (as root) from the same
+  # EnvironmentFile lines when it started this service. Without one, server.js runs, as before.
+  role=$(printf '%s' "${FAILOVER_ROLE:-}" | tr -d "[:space:]\"'" | tr '[:upper:]' '[:lower:]')
+fi
 case "$role" in
   auto|backup) exec "$(cat node-path.txt)" scripts/service-supervisor.mjs ;;
 esac
