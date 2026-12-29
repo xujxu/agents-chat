@@ -181,7 +181,7 @@ export function supervise({
       s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     } catch { /* not written yet */ }
     const mine = s?.pid === agent.pid;
-    if (heartbeat.pid !== agent.pid) heartbeat = { pid: agent.pid, at: agent.startedAt };
+    if (heartbeat.pid !== agent.pid || heartbeat.at < agent.startedAt) heartbeat = { pid: agent.pid, at: agent.startedAt };
     const aliveAt = mine ? Date.parse(s.aliveAt) : NaN;
     if (Number.isFinite(aliveAt) && aliveAt > heartbeat.at) heartbeat.at = aliveAt;
     // A frozen agent: no heartbeat since it started or since its last one.
