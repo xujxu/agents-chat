@@ -220,12 +220,18 @@ describe('service supervisor', { skip }, () => {
   });
 
   test('starts nothing until .env.local can be read', async () => {
-    const t = setup(null);
+    const t = setup(null, { startEnv: {} });
     await new Promise((r) => setTimeout(r, 400));
     assert.equal(t.pids('app').length + t.pids('agent').length, 0);
     assert.ok(t.logs.some((l) => /starting nothing until it can be read/.test(l)), t.logs.join('\n'));
     t.setRole('FAILOVER_ROLE=backup\n');
     await until('app started', () => t.live('app').length === 1);
+  });
+
+  test('uses the role systemd loaded while .env.local can\'t be read, so a root-only file still serves with backup', async () => {
+    const t = setup(null, { startEnv: { FAILOVER_ROLE: 'backup' } });
+    await until('app started', () => t.live('app').length === 1);
+    assert.equal(t.pids('agent').length, 0);
   });
 
   test('restarts an agent that stopped writing its heartbeat', async () => {

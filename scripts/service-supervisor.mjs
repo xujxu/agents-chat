@@ -100,6 +100,8 @@ function createChild(name, log) {
  */
 export function supervise({
   envFile,
+  // What systemd loaded (as root) from the same EnvironmentFile lines; see readSettings.
+  startEnv = process.env,
   stateFile,
   appCommand,
   agentCommand,
@@ -145,14 +147,18 @@ export function supervise({
       env = parseEnvFile(fs.readFileSync(envFile, 'utf8'));
       settingsMissing = false;
     } catch (err) {
+      // Not readable by the service user (root-only) but read by systemd: use what it loaded until the file can
+      // be read. Without a role there (the file was missing then too), start nothing.
+      const fallback = role === null && String(startEnv.FAILOVER_ROLE ?? '').trim() !== '';
       if (!settingsMissing) {
-        log(role === null
-          ? `Could not read ${envFile} (${err.code ?? err.message}); starting nothing until it can be read.`
-          : `Could not read ${envFile} (${err.code ?? err.message}); keeping the failover role ${role}.`);
+        const what = role !== null ? `keeping the failover role ${role}`
+          : fallback ? 'using the settings the service started with' : 'starting nothing until it can be read';
+        log(`Could not read ${envFile} (${err.code ?? err.message}); ${what}.`);
       }
       settingsMissing = true;
-      if (role === null) return false;
-      return true;
+      if (role !== null) return true;
+      if (!fallback) return false;
+      env = { ...startEnv };
     }
     const next = String(env.FAILOVER_ROLE || 'off').trim().toLowerCase();
     if (next !== role) {
