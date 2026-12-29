@@ -121,7 +121,7 @@ Exit codes: `0` succeeded, `1` failed (the previous version is running), `2` inv
 
 #### Windows (Scheduled Task)
 
-Step-by-step guides: [First-time deployment on Windows 11](docs/deploy-windows.md) · [Updating on Windows](docs/update-windows.md).
+Step-by-step guides: [First-time deployment on Windows 11](docs/deploy-windows.md) · [Updating on Windows](docs/update-windows.md) · [Warm standby and automatic failover](docs/deploy-windows.md#optional-warm-standby-failover).
 
 Run from an elevated PowerShell in a checkout of this repo. `-ProjectDir` can also be set with `$env:AGENTS_CHAT_PROJECT_DIR`.
 

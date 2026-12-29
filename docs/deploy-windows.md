@@ -359,6 +359,19 @@ when something isn't right.
 Each change to `.env.local` keeps the old file as `.env.local.bak-<time>`. Add `-SkipUpdate` to
 leave out `update.ps1`. Running it again is safe.
 
+**Test it.** Run a planned handover each way, preferably at a quiet time, because replies in
+progress stop:
+
+1. On the primary, run `.\scripts\failover.ps1 handover`. It waits for running replies (up to 10
+   minutes; `-DrainSeconds 60` shortens it), stops the app, uploads a final snapshot and releases
+   the lease. The standby restores that snapshot and starts within about a minute. If it doesn't
+   take over within 2 minutes, the primary takes the lease back and serves again.
+2. Check that the public URL works and shows your recent chats, send a message to an agent, and
+   run `failover.ps1 status` on both servers: the standby now holds the lease and serves. Run
+   `devtunnel show <tunnel>`; it should show 1 host.
+3. On the new holder, run `.\scripts\failover.ps1 handover` to move back. The original primary
+   should have the changes made in step 2.
+
 **Turn it off.** Run `.\scripts\failover.ps1 disable-auto` on the standby first, then on the server
 that holds the lease:
 
