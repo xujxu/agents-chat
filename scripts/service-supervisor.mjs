@@ -3,10 +3,12 @@
 // scripts/run-release.sh runs it instead of server.js when FAILOVER_ROLE is auto or backup; with other roles the
 // service runs server.js directly, as before. It does what scripts/service-watchdog.ps1 does on Windows:
 // - re-reads FAILOVER_ROLE from .env.local every few seconds, so enable-auto and disable-auto need no restart;
-// - auto: keeps `failover/cli.mjs agent` running, and runs the app (and the dev tunnel, when DEV_TUNNEL_NAME is
-//   set) only while the agent's decision is 'serve'; on 'standby' it stops them;
+// - auto: keeps `failover/cli.mjs agent` running, and runs the app only while the agent's decision is 'serve';
+//   on 'standby' it stops it;
 // - backup: runs the app, and `cli.mjs snapshot --scheduled` every FAILOVER_SNAPSHOT_MINUTES;
 // - any other role: runs the app.
+// With DEV_TUNNEL_NAME set, it also hosts the dev tunnel while the app runs, as start.ps1 does on Windows, so the
+// public URL stays up when disable-auto changes the holder's role from auto to backup.
 // It restarts children that exit, with backoff, and stops them all when systemd stops the service.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -46,6 +48,13 @@ function createChild(name, log) {
           c.exitedAt = Date.now();
           c.exitCode = code ?? signal;
           c.crashed = !child.stopping;
+          // It exited by itself: stop what it started too (systemd did this when server.js was the main process),
+          // so nothing from this run keeps going after a restart or on standby.
+          if (c.crashed && child.pid) {
+            try {
+              process.kill(-child.pid, 'SIGKILL');
+            } catch { /* the group is already empty */ }
+          }
           resolve();
         };
         child.once('exit', done);
@@ -193,7 +202,7 @@ export function supervise({
       }
       if (Date.now() >= appNextStart) app.start(appCommand());
     }
-    const tunnelName = role === 'auto' ? String(env.DEV_TUNNEL_NAME || '').trim() : '';
+    const tunnelName = String(env.DEV_TUNNEL_NAME || '').trim();
     if (!tunnelName) {
       await tunnel.stop();
     } else if (!tunnel.running && app.running) {

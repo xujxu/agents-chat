@@ -162,11 +162,26 @@ describe('service supervisor', { skip }, () => {
     await until('tunnel stopped', () => t.live('tunnel').length === 0 && t.live('app').length === 0);
   });
 
-  test('does not host a tunnel without automatic failover', async () => {
-    const t = setup('FAILOVER_ROLE=backup\nDEV_TUNNEL_NAME=my-tunnel\n');
-    await until('app started', () => t.live('app').length === 1);
+  test('keeps hosting the tunnel when disable-auto changes the role from auto to backup', async () => {
+    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\nDEV_TUNNEL_NAME=my-tunnel\n');
+    t.decide('serve');
+    await until('tunnel started', () => t.live('tunnel').length === 1);
+    const [tunnelPid] = t.live('tunnel');
+    const [appPid] = t.live('app');
+    t.setRole('FAILOVER_ROLE=backup\nDEV_TUNNEL_NAME=my-tunnel\n');
+    await until('agent stopped', () => t.live('agent').length === 0);
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(t.pids('tunnel').length, 0);
+    assert.deepEqual(t.live('tunnel'), [tunnelPid]);
+    assert.deepEqual(t.live('app'), [appPid]);
+  });
+
+  test('when the app exits by itself, the processes it started are stopped before it restarts', async () => {
+    const t = setup('FAILOVER_ROLE=backup\n');
+    await until('app and grandchild started', () => t.live('app').length === 1 && t.live('grandchild').length === 1);
+    const [first] = t.live('grandchild');
+    process.kill(t.live('app')[0], 'SIGKILL');
+    await until('old grandchild stopped', () => !alive(first));
+    await until('app restarted', () => t.live('app').length === 1 && t.live('grandchild').length === 1);
   });
 
   test('with backup, runs a scheduled snapshot, then waits FAILOVER_SNAPSHOT_MINUTES', async () => {

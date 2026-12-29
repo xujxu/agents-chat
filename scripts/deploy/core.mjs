@@ -208,7 +208,12 @@ function removeRelease(dir) {
 function fixOwner(...dirs) {
   if (isWin) return;
   const user = state.service.user;
-  if (user && user !== 'root') run('chown', ['-R', `${user}:`, P.shared, ...dirs], { step: 'data' });
+  if (!user || user === 'root') return;
+  // Automatic failover and scheduled snapshots (scripts/failover) keep their state in <root>/failover; the root
+  // itself belongs to root, so the service user can't create it.
+  const failoverDir = path.join(P.root, 'failover');
+  fs.mkdirSync(failoverDir, { recursive: true });
+  run('chown', ['-R', `${user}:`, P.shared, failoverDir, ...dirs], { step: 'data' });
 }
 
 // Automatic failover (scripts/failover): the standby server keeps the app stopped, so there is nothing to check.

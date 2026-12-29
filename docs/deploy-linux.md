@@ -234,9 +234,9 @@ the service user.
    ```
 
    Only the server that serves may receive traffic on the public URL. To host a dev
-   tunnel from the service, add `DEV_TUNNEL_NAME=<tunnel>`. With `auto`, the service then
-   runs `devtunnel host <tunnel>` while this server serves, and stops it while it stands
-   by. Install the [devtunnel CLI](https://learn.microsoft.com/azure/developer/dev-tunnels/get-started),
+   tunnel from the service, add `DEV_TUNNEL_NAME=<tunnel>`. With `backup` or `auto`, the
+   service then runs `devtunnel host <tunnel>` while the app runs here, and stops it while
+   this server stands by; stop any other host of that tunnel on this server. Install the [devtunnel CLI](https://learn.microsoft.com/azure/developer/dev-tunnels/get-started),
    sign in as the service user (`devtunnel user login`), and set
    `DEV_TUNNEL_BIN=<full path to devtunnel>` unless it is in `/usr/local/bin` or `/usr/bin`.
    If you use another proxy or load balancer, send traffic only to the server whose
