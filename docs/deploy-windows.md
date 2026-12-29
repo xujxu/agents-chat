@@ -326,25 +326,74 @@ watchdog checks the lease every 30 seconds:
   row. It restores the latest snapshot, uploads a fresh one, and then starts the app.
 - A server that sees the other one holding the lease stops its app within 30 seconds.
 
-**Setup.** First complete the one-time setup above on both servers. Both `.env.local` files
-must have the same `DEV_TUNNEL_URL`; `auto` refuses to run without it. Then:
+**Turn it on.** First complete the one-time setup above on both servers. Both `.env.local` files
+must have the same `DEV_TUNNEL_URL`; `auto` refuses to run without it. Then run the same command
+in an elevated PowerShell on each server, from `C:\src\agents-chat` after `git pull`. Run it on the
+primary first, then on the standby:
 
-1. On the primary, claim the lease. This doesn't need `FAILOVER_ROLE=auto` yet:
-   `C:\agents-chat\current\scripts\failover.ps1 claim`
-   The claiming server keeps its own data, even if the latest snapshot came from the other server.
-2. On the primary, set `FAILOVER_ROLE=auto` and run `scripts\restart.ps1`.
-3. On the standby, set `FAILOVER_ROLE=auto` *before* running
-   `Enable-ScheduledTask -TaskName Agents-Chat-Startup` and `Start-ScheduledTask -TaskName Agents-Chat-Startup`.
-   It stays on standby.
+```powershell
+.\scripts\failover.ps1 enable-auto
+```
 
-Don't change a standby's role away from `auto` while its task is enabled. With any other
+It finds the deployment root from the Scheduled Task, and refuses with the reason and the next step
+when something isn't right.
+
+- **On the primary**, where no server holds the lease yet, it:
+  1. checks that the app is healthy here;
+  2. runs `update.ps1`;
+  3. claims the lease;
+  4. sets `FAILOVER_ROLE=auto`;
+  5. waits until this server serves and the public URL answers.
+
+  The app keeps running; changing the role doesn't restart it. The claiming server keeps its own
+  data. If the latest snapshot came from the other server, it refuses unless you add `-Force`.
+- **On the standby**, where the other server holds the lease, it:
+  1. checks that the public URL is healthy and that the holder renews the lease;
+  2. sets `FAILOVER_ROLE=auto`;
+  3. runs `update.ps1`;
+  4. starts the task;
+  5. waits until this server stands by with the app stopped.
+
+  The role is set before the task starts, so the app never starts here.
+
+Each change to `.env.local` keeps the old file as `.env.local.bak-<time>`. Add `-SkipUpdate` to
+leave out `update.ps1`. Running it again is safe.
+
+**Test it.** Run a planned handover each way, preferably at a quiet time, because replies in
+progress stop:
+
+1. On the primary, run `.\scripts\failover.ps1 handover`. It waits for running replies (up to 10
+   minutes; `-DrainSeconds 60` shortens it), stops the app, uploads a final snapshot and releases
+   the lease. The standby restores that snapshot and starts within about a minute. If it doesn't
+   take over within 2 minutes, the primary takes the lease back and serves again.
+2. Check that the public URL works and shows your recent chats, send a message to an agent, and
+   run `failover.ps1 status` on both servers: the standby now holds the lease and serves. Run
+   `devtunnel show <tunnel>`; it should show 1 host.
+3. On the new holder, run `.\scripts\failover.ps1 handover` to move back. The original primary
+   should have the changes made in step 2.
+
+**Turn it off.** Run `.\scripts\failover.ps1 disable-auto` on the standby first, then on the server
+that holds the lease:
+
+- **On the standby**, it stops and disables the task, then sets `FAILOVER_ROLE=off`.
+- **On the holder**, it sets `FAILOVER_ROLE=backup`. The app keeps serving and uploading snapshots.
+  The holder refuses until every other server has run `disable-auto` and recorded that it is off,
+  because a standby still on `auto` would take over and both would serve. It also refuses when it
+  can't read those records. Add `-Force` only if there is no other server.
+
+Each server records its role in `hosts/<computer name>.json` in the container; `failover.ps1 status`
+shows them.
+
+Don't change a standby's role away from `auto` by hand while its task is enabled. With any other
 role, the watchdog starts the app.
 
 **Commands** (elevated PowerShell, in `C:\agents-chat\current\scripts`):
 
 | Command | What it does |
 |---|---|
-| `failover.ps1 status` | Shows the lease holder, the latest snapshot and what the local agent is doing. |
+| `failover.ps1 status` | Shows the lease holder, the latest snapshot, each server's role and what the local agent is doing. |
+| `failover.ps1 enable-auto [-SkipUpdate] [-Force]` | Turns automatic failover on here (see above). |
+| `failover.ps1 disable-auto [-Force]` | Turns it off here (see above). |
 | `failover.ps1 handover [-DrainSeconds 600]` | On the holder: waits for running agent replies (up to 10 minutes by default), stops the app, uploads a final snapshot and releases the lease. The other server takes over within a minute. If it doesn't within 2 minutes (for example, its task isn't running), this server takes the lease back and serves again. |
 | `failover.ps1 takeover [-Force]` | On the standby: takes the lease now. It is refused while the public URL is healthy unless you add `-Force`, which loses the holder's changes since its last snapshot. |
 

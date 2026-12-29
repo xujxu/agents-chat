@@ -82,6 +82,20 @@ it**, so chats and messages created since then are lost; that is why
 `-AcceptDataLoss` is required. To keep them, export or copy what you need first,
 or update forward to a fixed commit instead.
 
+## With automatic failover
+
+If the server runs with `FAILOVER_ROLE=auto` (see
+[Automatic failover](deploy-windows.md#automatic-failover)), update both servers the same
+way, one at a time:
+
+- On the **standby**, the app stays stopped, so `update.ps1` skips the health check and says
+  `Not checking health: this server is the failover standby ...`. That's expected.
+- On the server that **holds the lease**, the app is down for the usual minute. The standby
+  doesn't take over, because it waits `FAILOVER_TAKEOVER_MINUTES` (10 by default) first.
+- `restart.ps1` on the standby also keeps the app stopped.
+- Don't edit `FAILOVER_ROLE` by hand. Use `failover.ps1 enable-auto` and `disable-auto`, which
+  change it in a safe order. Other settings in `.env.local` can be changed as usual.
+
 ## Change settings without updating
 
 After editing `C:\agents-chat\shared\.env.local`, restart the app (elevated
