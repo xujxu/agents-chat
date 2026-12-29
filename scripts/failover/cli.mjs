@@ -20,6 +20,8 @@ import { GuardError, listSnapshots, readLatest, restoreSnapshot, takeSnapshot } 
 const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const TICK_MS = 30_000;
+// The service loop restarts an agent whose aliveAt is older than 5 minutes (a frozen process).
+const HEARTBEAT_MS = 15_000;
 const COMMANDS = ['snapshot', 'restore', 'list', 'status', 'claim', 'handover', 'takeover', 'agent', 'enable-auto', 'disable-auto'];
 const USAGE = `Usage: scripts/${FAILOVER} <command> [options]
 
@@ -281,6 +283,14 @@ async function runAgent({ paths, config, store, host, log, parentPid }) {
   };
   const stamp = envStamp();
   const persisted = readJson(paths.stateFile) ?? {};
+  let lastState = null;
+  const writeState = () => {
+    try {
+      writeJsonAtomic(paths.stateFile, { pid: process.pid, ...lastState, aliveAt: new Date().toISOString() });
+    } catch (err) {
+      log(`Could not write ${paths.stateFile}: ${err.message}`);
+    }
+  };
   const agent = createAgent({
     store,
     host,
@@ -302,16 +312,17 @@ async function runAgent({ paths, config, store, host, log, parentPid }) {
     }),
     persisted,
     saveState: (state) => {
-      try {
-        writeJsonAtomic(paths.stateFile, { pid: process.pid, ...state });
-      } catch (err) {
-        log(`Could not write ${paths.stateFile}: ${err.message}`);
-      }
+      lastState = state;
+      writeState();
     },
     log,
   });
   log(`Agent started (pid ${process.pid}) on ${host}: takeover after ${config.takeoverMinutes} minutes; public URL ${config.publicUrl}.`);
 
+  // updatedAt only moves when a tick finishes; aliveAt shows the process still runs while a tick waits on storage.
+  const heartbeat = setInterval(() => {
+    if (lastState) writeState();
+  }, HEARTBEAT_MS);
   let nextTick = 0;
   for (;;) {
     if (parentPid && !processAlive(parentPid)) {
@@ -336,6 +347,7 @@ async function runAgent({ paths, config, store, host, log, parentPid }) {
     }
     await sleep(1000);
   }
+  clearInterval(heartbeat);
   await agent.idle();
   return 0;
 }

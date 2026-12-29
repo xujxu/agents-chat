@@ -148,7 +148,8 @@ if [[ $command == enable-auto ]]; then
   (( skip_update )) && require_supervisor
   # The role first: with any other role the service would start the app, and two servers would serve.
   run_phase apply standby
-  # A failed update rolls back and restarts the service, possibly on a release that ignores auto and would serve.
+  # A failed update rolls back. Deploy leaves the service stopped when the old release ignores auto (it would serve);
+  # stopping it here as well covers a rollback onto a release that does support it.
   on_fail=stop_service
   update_server "$SERVICE_NAME is stopped and disabled here. Fix the problem (see the output above and journalctl -u $SERVICE_NAME), then run enable-auto again."
   require_supervisor stop_service

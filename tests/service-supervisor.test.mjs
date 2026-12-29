@@ -32,12 +32,14 @@ afterEach(async () => {
   for (const s of running.splice(0)) await s.stop();
 });
 
-function setup(envText) {
+// envText null: no .env.local yet.
+function setup(envText, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'supervisor-'));
   const envFile = path.join(dir, '.env.local');
   const stateFile = path.join(dir, 'agent-state.json');
   const decisionFile = path.join(dir, 'decision');
-  fs.writeFileSync(envFile, envText);
+  const modeFile = path.join(dir, 'mode');
+  if (envText !== null) fs.writeFileSync(envFile, envText);
   const pidsFile = (name) => path.join(dir, `${name}.pids`);
   const record = (name) => `fs.appendFileSync(${JSON.stringify(pidsFile(name))}, process.pid + '\\n');`;
   const script = (name, body) => {
@@ -48,10 +50,19 @@ function setup(envText) {
   // The app starts a process of its own (like the agents it runs); stopping the app must stop it too.
   const app = script('app', `const g = spawn(process.execPath, ['-e', ${JSON.stringify(`${record('grandchild')} setInterval(() => {}, 1000);`)}], { stdio: 'ignore' });
 setInterval(() => {}, 1000);`);
-  const agent = script('agent', `setInterval(() => {
-  let d = 'unknown';
-  try { d = fs.readFileSync(${JSON.stringify(decisionFile)}, 'utf8').trim(); } catch {}
-  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ pid: process.pid, decision: d }));
+  // Like cli.mjs agent: updatedAt when a tick finishes, aliveAt as a heartbeat. Mode 'hang': ticks stop finishing
+  // (heartbeat only); 'freeze': the process stops writing anything.
+  const agent = script('agent', `let d = 'unknown';
+let updatedAt = new Date().toISOString();
+setInterval(() => {
+  let mode = '';
+  try { mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim(); } catch {}
+  if (mode === 'freeze') return;
+  if (mode !== 'hang') {
+    try { d = fs.readFileSync(${JSON.stringify(decisionFile)}, 'utf8').trim(); } catch { d = 'unknown'; }
+    updatedAt = new Date().toISOString();
+  }
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ pid: process.pid, decision: d, updatedAt, aliveAt: new Date().toISOString() }));
 }, 20);`);
   const tunnel = script('tunnel', `fs.appendFileSync(${JSON.stringify(path.join(dir, 'tunnel.args'))}, process.argv.slice(2).join(' ') + '\\n');
 setInterval(() => {}, 1000);`);
@@ -69,6 +80,7 @@ setInterval(() => {}, 1000);`);
     restartDelayMs: 200,
     maxBackoffMs: 400,
     quickRestartMs: 100,
+    ...options,
     log: (m) => logs.push(m),
   });
   running.push(s);
@@ -85,7 +97,9 @@ setInterval(() => {}, 1000);`);
     pids,
     live: (name) => pids(name).filter(alive),
     setRole: (text) => fs.writeFileSync(envFile, text),
+    removeEnv: () => fs.rmSync(envFile),
     decide: (d) => fs.writeFileSync(decisionFile, d),
+    agentMode: (m) => fs.writeFileSync(modeFile, m),
     readFile: (name) => fs.readFileSync(path.join(dir, name), 'utf8'),
     stateFile,
   };
@@ -182,6 +196,65 @@ describe('service supervisor', { skip }, () => {
     process.kill(t.live('app')[0], 'SIGKILL');
     await until('old grandchild stopped', () => !alive(first));
     await until('app restarted', () => t.live('app').length === 1 && t.live('grandchild').length === 1);
+  });
+
+  test('keeps the auto role while .env.local is missing, so a standby stays stopped and a holder keeps serving', async () => {
+    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\n');
+    t.decide('standby');
+    await until('agent started', () => t.live('agent').length === 1);
+    const [agentPid] = t.live('agent');
+    t.removeEnv();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(t.pids('app').length, 0, 'the standby does not start the app');
+    assert.deepEqual(t.live('agent'), [agentPid]);
+    assert.ok(t.logs.some((l) => /Could not read .*keeping the failover role auto/.test(l)), t.logs.join('\n'));
+
+    t.setRole('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\n');
+    t.decide('serve');
+    await until('app started', () => t.live('app').length === 1);
+    const [appPid] = t.live('app');
+    t.removeEnv();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(t.live('app'), [appPid]);
+    assert.deepEqual(t.live('agent'), [agentPid]);
+  });
+
+  test('starts nothing until .env.local can be read', async () => {
+    const t = setup(null);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(t.pids('app').length + t.pids('agent').length, 0);
+    assert.ok(t.logs.some((l) => /starting nothing until it can be read/.test(l)), t.logs.join('\n'));
+    t.setRole('FAILOVER_ROLE=backup\n');
+    await until('app started', () => t.live('app').length === 1);
+  });
+
+  test('restarts an agent that stopped writing its heartbeat', async () => {
+    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\n', { staleMs: 300 });
+    t.decide('standby');
+    await until('agent started', () => t.live('agent').length === 1);
+    t.agentMode('freeze');
+    await until('agent restarted', () => t.pids('agent').length === 2, 4000);
+    assert.ok(t.logs.some((l) => /has not written a heartbeat .*restarting it/.test(l)), t.logs.join('\n'));
+    assert.equal(t.pids('app').length, 0);
+  });
+
+  test('stops the app when the agent gives no fresh serve decision for the hold period', async () => {
+    const t = setup('FAILOVER_ROLE=auto\nDEV_TUNNEL_URL=https://x.example\nDEV_TUNNEL_NAME=my-tunnel\n', { staleMs: 200, serveHoldMs: () => 600 });
+    t.decide('serve');
+    await until('app and tunnel started', () => t.live('app').length === 1 && t.live('tunnel').length === 1);
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(t.pids('app').length, 1, 'fresh serve decisions keep the app running past the hold period');
+
+    // The agent still runs (heartbeat) but its last decision gets old, as when storage requests hang.
+    t.agentMode('hang');
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(t.live('app').length, 1, 'an old decision keeps the app until the hold period ends');
+    await until('app and tunnel stopped', () => t.live('app').length === 0 && t.live('tunnel').length === 0, 4000);
+    assert.ok(t.logs.some((l) => /no fresh decision from the failover agent/.test(l)), t.logs.join('\n'));
+    assert.equal(t.pids('agent').length, 1, 'the agent itself is alive, so it is not restarted');
+
+    t.agentMode('');
+    await until('app started again on a fresh serve', () => t.live('app').length === 1);
   });
 
   test('with backup, runs a scheduled snapshot, then waits FAILOVER_SNAPSHOT_MINUTES', async () => {

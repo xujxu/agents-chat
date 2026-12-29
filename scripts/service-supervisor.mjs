@@ -2,7 +2,11 @@
 // Linux service entry for automatic failover and scheduled snapshots (docs/deploy-linux.md "Automatic failover").
 // scripts/run-release.sh runs it instead of server.js when FAILOVER_ROLE is auto or backup; with other roles the
 // service runs server.js directly, as before. It does what scripts/service-watchdog.ps1 does on Windows:
-// - re-reads FAILOVER_ROLE from .env.local every few seconds, so enable-auto and disable-auto need no restart;
+// - re-reads FAILOVER_ROLE from .env.local every few seconds, so enable-auto and disable-auto need no restart. If
+//   the file is missing or unreadable, it keeps the last role it read, and starts nothing until it has read one;
+// - auto: trusts the agent's decision only while it is fresh (updatedAt within staleMs). An agent whose heartbeat
+//   (aliveAt) is older than staleMs is frozen and restarted. Without a fresh 'serve' for the takeover period minus
+//   a minute, the app is stopped, because the other server may have taken over by then;
 // - auto: keeps `failover/cli.mjs agent` running, and runs the app only while the agent's decision is 'serve';
 //   on 'standby' it stops it;
 // - backup: runs the app, and `cli.mjs snapshot --scheduled` every FAILOVER_SNAPSHOT_MINUTES;
@@ -14,7 +18,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readEnvFile, resolvePaths } from './failover/config.mjs';
+import { parseEnvFile, resolvePaths } from './failover/config.mjs';
 
 const STOP_GRACE_MS = 15_000;
 
@@ -106,6 +110,12 @@ export function supervise({
   restartDelayMs = 10_000,
   maxBackoffMs = 120_000,
   quickRestartMs = 2000,
+  staleMs = 5 * 60_000,
+  // How long the app keeps running without a fresh 'serve' from the agent, from the FAILOVER_TAKEOVER_MINUTES setting.
+  serveHoldMs = (settings) => {
+    const n = Number(settings.FAILOVER_TAKEOVER_MINUTES);
+    return ((Number.isInteger(n) && n >= 3 ? n : 10) - 1) * 60_000;
+  },
   log = (msg) => process.stdout.write(`[${new Date().toISOString()}] [supervisor] ${msg}\n`),
 }) {
   const app = createChild('The app', log);
@@ -124,30 +134,58 @@ export function supervise({
   let tunnelNextStart = 0;
   let snapshotNextCheck = Date.now() + snapshotCheckMs;
   let snapshotLastRun = 0;
+  let settingsMissing = false;
+  let lastServeAt = 0;
 
   const backoff = (d) => Math.min(Math.max(d * 2, restartDelayMs), maxBackoffMs);
 
+  // Returns false while no settings have been read yet.
   function readSettings() {
     try {
-      env = readEnvFile(envFile);
+      env = parseEnvFile(fs.readFileSync(envFile, 'utf8'));
+      settingsMissing = false;
     } catch (err) {
-      log(`Could not read ${envFile}: ${err.message}. Keeping the previous settings.`);
+      if (!settingsMissing) {
+        log(role === null
+          ? `Could not read ${envFile} (${err.code ?? err.message}); starting nothing until it can be read.`
+          : `Could not read ${envFile} (${err.code ?? err.message}); keeping the failover role ${role}.`);
+      }
+      settingsMissing = true;
+      if (role === null) return false;
+      return true;
     }
     const next = String(env.FAILOVER_ROLE || 'off').trim().toLowerCase();
     if (next !== role) {
       role = next;
+      // A server already serving (backup to auto on the holder) keeps the app while its new agent starts.
+      lastServeAt = Date.now();
       log(['off', 'backup', 'auto'].includes(role) ? `Failover role: ${role}` : `Failover role '${role}' is not supported; it works as off.`);
     }
+    return true;
   }
 
   // 'serve', 'standby', or 'unknown' (no fresh answer from this supervisor's agent yet: keep things as they are).
-  function decision() {
+  async function decision() {
     if (role !== 'auto') return 'serve';
     if (!agent.running) return 'unknown';
+    let s = null;
     try {
-      const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      if (s.pid === agent.pid && (s.decision === 'serve' || s.decision === 'standby')) return s.decision;
+      s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     } catch { /* not written yet */ }
+    const mine = s?.pid === agent.pid;
+    // A frozen agent: no heartbeat since it started or since its last one.
+    const aliveAt = mine ? Date.parse(s.aliveAt) : NaN;
+    const since = Number.isFinite(aliveAt) ? Math.max(aliveAt, agent.startedAt) : agent.startedAt;
+    if (Date.now() - since > staleMs) {
+      log(`The failover agent (PID ${agent.pid}) has not written a heartbeat for ${Math.round((Date.now() - since) / 1000)} seconds; restarting it.`);
+      await agent.stop();
+      agent.crashed = true;
+      return 'unknown';
+    }
+    if (mine && Date.now() - Date.parse(s.updatedAt) <= staleMs && (s.decision === 'serve' || s.decision === 'standby')) {
+      if (s.decision === 'serve') lastServeAt = Date.now();
+      return s.decision;
+    }
     return 'unknown';
   }
 
@@ -182,6 +220,16 @@ export function supervise({
       return;
     }
     if (d !== 'serve') {
+      if (role === 'auto' && (app.running || tunnel.running) && Date.now() - lastServeAt > serveHoldMs(env)) {
+        log(`Automatic failover: no fresh decision from the failover agent for ${Math.round((Date.now() - lastServeAt) / 1000)} seconds; ` +
+          'stopping the app, because the other server may have taken over. See logs/failover.log.');
+        standingBy = true;
+        await app.stop();
+        await tunnel.stop();
+        appDelay = restartDelayMs;
+        appNextStart = 0;
+        return;
+      }
       if (!app.running && !standingBy) {
         log('Automatic failover: waiting for the failover agent before starting the app. See logs/failover.log.');
         standingBy = true;
@@ -231,11 +279,12 @@ export function supervise({
     log(`Starting (PID ${process.pid}). Settings: ${envFile}`);
     while (!stopping) {
       try {
-        readSettings();
-        await updateAgent();
-        if (stopping) break;
-        await updateApp(decision());
-        updateSnapshots();
+        if (readSettings()) {
+          await updateAgent();
+          if (stopping) break;
+          await updateApp(await decision());
+          updateSnapshots();
+        }
       } catch (err) {
         log(`Unexpected error: ${err.stack || err.message}`);
       }

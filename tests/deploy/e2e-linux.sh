@@ -162,8 +162,28 @@ if version > /dev/null 2>&1; then fail "the app serves without the failover leas
 systemctl is-active --quiet agents-chat || fail "the service should keep running and stand by"
 journalctl -u agents-chat -n 200 --no-pager | grep -q 'Failover role: auto' || fail "the supervisor did not log the auto role"
 
+step "8c2. FAILOVER_ROLE=auto: deploy neither switches to nor rolls back onto a release without failover support"
+v4dir=$(readlink -f "$ROOT/current")
+target=$(d restore --dry-run --json | node -pe 'JSON.parse(require("fs").readFileSync(0)).to')
+mv "$ROOT/releases/$target/scripts/service-supervisor.mjs" "$T/supervisor.restore-target"
+expect_exit 2 d restore --accept-data-loss
+[[ "$(readlink -f "$ROOT/current")" == "$v4dir" ]] || fail "restore switched to a release without failover support"
+systemctl is-active --quiet agents-chat || fail "a refused restore should not stop the service"
+mv "$T/supervisor.restore-target" "$ROOT/releases/$target/scripts/service-supervisor.mjs"
+# The update can't pass its health check (the app stays stopped on a standby without a fresh decision), so it
+# rolls back to the current release, which here has no supervisor.
+mv "$v4dir/scripts/service-supervisor.mjs" "$T/supervisor.current"
+expect_exit 1 d update --revision "$UNHEALTHY" --no-install --wait 30
+[[ "$(state 's.lastResult.outcome')" == rolled-back ]] || fail "expected rolled-back"
+[[ "$(readlink -f "$ROOT/current")" == "$v4dir" ]] || fail "not rolled back to the previous release"
+state 's.lastResult.message' | grep -q 'left the service stopped and disabled' || fail "rollback note missing: $(state 's.lastResult.message')"
+if systemctl is-active --quiet agents-chat; then fail "the rollback started a release that would serve without the lease"; fi
+if systemctl is-enabled --quiet agents-chat; then fail "the rollback should disable the service"; fi
+mv "$T/supervisor.current" "$v4dir/scripts/service-supervisor.mjs"
+
 step "8d. back to FAILOVER_ROLE=off: server.js runs directly again"
 cp "$T/env.before-failover" "$envf"
+systemctl enable agents-chat
 systemctl restart agents-chat
 wait_version "$V4"
 if main_cmd | grep -q 'service-supervisor\.mjs'; then fail "the supervisor should not run with FAILOVER_ROLE=off"; fi

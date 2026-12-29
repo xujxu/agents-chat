@@ -80,6 +80,8 @@ export function createLinuxService({ name = 'agents-chat', root }) {
 
     stop: () => systemctl('stop', name),
     start: () => systemctl('start', name),
+    // Stopped, and not started again at boot.
+    disable: () => systemctl('disable', '--now', name),
     serviceUser() {
       return this.settings().user || 'root';
     },
