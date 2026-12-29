@@ -422,6 +422,17 @@ but skip the health check, because the app is meant to be stopped.
 - The standby takes over only when the holder stops renewing. If the holder's app is healthy
   but its tunnel is down, the holder keeps renewing and the standby doesn't take over;
   restart the tunnel or run `handover`.
+- The service trusts the agent's decision only while it is fresh. It restarts an agent that
+  hasn't written a heartbeat for 5 minutes. If no fresh "serve" decision arrives for
+  `FAILOVER_TAKEOVER_MINUTES` minus 1 minute, for example because storage requests hang, it
+  stops the app, because the standby may have taken over. The app starts again on the next
+  fresh "serve".
+- If `.env.local` can't be read, the service keeps the last role it read. When it can't
+  read the file at startup, it starts nothing until it can.
+- With `FAILOVER_ROLE=auto`, `deploy.ps1` refuses to switch to a release from before
+  automatic failover, which would serve without the lease. If a failed update would roll
+  back to such a release, it leaves the task stopped and disabled; run
+  `failover.ps1 enable-auto` to update and start it again.
 
 | Setting | Default | Meaning |
 |---|---|---|

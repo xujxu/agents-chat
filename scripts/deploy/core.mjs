@@ -14,6 +14,8 @@ import {
   hasCommand, inlineOutsideLinks, inspectLock, isWin, linkShared, listDirs, log, npm, readJson, readLink, removeLink, rename,
   replaceContents, replaceLink, run, sha256File, waitForIdle, waitHealthy, waitPortFree, writeJson,
 } from './fsops.mjs';
+import { readEnvFile } from '../failover/config.mjs';
+import { FAILOVER } from '../failover/platform.mjs';
 import { createLinuxService } from './service-linux.mjs';
 import { createWindowsService } from './service-windows.mjs';
 
@@ -208,7 +210,31 @@ function removeRelease(dir) {
 function fixOwner(...dirs) {
   if (isWin) return;
   const user = state.service.user;
-  if (user && user !== 'root') run('chown', ['-R', `${user}:`, P.shared, ...dirs], { step: 'data' });
+  if (!user || user === 'root') return;
+  // Automatic failover and scheduled snapshots (scripts/failover) keep their state in <root>/failover; the root
+  // itself belongs to root, so the service user can't create it.
+  const failoverDir = path.join(P.root, 'failover');
+  fs.mkdirSync(failoverDir, { recursive: true });
+  run('chown', ['-R', `${user}:`, P.shared, failoverDir, ...dirs], { step: 'data' });
+}
+
+// Automatic failover (scripts/failover): with FAILOVER_ROLE=auto the service must run a release whose service
+// loop waits for the failover agent before it starts the app. An older release would serve without the lease,
+// for example on the standby. Returns why the release can't run here, or null.
+function failoverBlocks(id) {
+  let role = 'auto'; // unreadable settings: assume the strictest role
+  try {
+    role = String(readEnvFile(path.join(P.shared, '.env.local')).FAILOVER_ROLE ?? 'off').trim().toLowerCase();
+  } catch { /* keep 'auto' */ }
+  if (role !== 'auto') return null;
+  const loop = isWin ? path.join('scripts', 'failover', 'lease.mjs') : path.join('scripts', 'service-supervisor.mjs');
+  if (exists(path.join(P.releases, id, loop))) return null;
+  return `FAILOVER_ROLE=auto is set, but release ${id} can't run automatic failover${isWin ? '' : ' on Linux'}, so it would serve without the failover lease.`;
+}
+
+function checkFailover(id) {
+  const blocked = failoverBlocks(id);
+  if (blocked) throw new DeployError(`${blocked} Pick a newer release, or turn automatic failover off first (${FAILOVER} disable-auto).`, 2, 'preflight');
 }
 
 // Automatic failover (scripts/failover): the standby server keeps the app stopped, so there is nothing to check.
@@ -252,6 +278,7 @@ async function stopService() {
 
 async function switchTo(op, to, { restoreData } = {}) {
   const from = state.current;
+  checkFailover(to);
   await drainReplies();
   state = beginSwitch(state, { op, from, to, now: Date.now() });
   save();
@@ -305,7 +332,12 @@ async function undo(outcome, err) {
     if (plan.removeService) svc.remove();
     if (plan.restoreService) svc.restore(path.join(P.backups, plan.restoreService));
     restored = true;
-    if (plan.start) {
+    const blocked = plan.start && plan.relinkTo ? failoverBlocks(plan.relinkTo) : null;
+    if (blocked) {
+      svc.disable();
+      notes.push(`Restored ${plan.relinkTo}, but left the service stopped and disabled: ${blocked} ` +
+        `Run "${FAILOVER} enable-auto" to update this server and start it again.`);
+    } else if (plan.start) {
       svc.start();
       if (plan.relinkTo) {
         const startedAt = Date.now();
@@ -352,6 +384,7 @@ async function install() {
   save();
   const id = buildOrFail();
   if (typeof id !== 'string') return id;
+  checkFailover(id);
   state = beginSwitch(state, { op: 'install', from: null, to: id, now: Date.now() });
   save();
   try {
@@ -388,6 +421,7 @@ async function importFrom() {
   save();
   const id = buildOrFail({ fallback: oldHead });
   if (typeof id !== 'string') return id;
+  checkFailover(id);
 
   await drainReplies();
   state = beginSwitch(state, { op: 'import', from: null, to: id, now: Date.now() });

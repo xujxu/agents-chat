@@ -95,6 +95,11 @@ export function createWindowsService({ name = 'Agents-Chat-Startup', root }) {
           ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }`);
     },
 
+    // stop() also disables the task, so it doesn't start again at logon.
+    disable() {
+      this.stop();
+    },
+
     start() {
       ps(`Enable-ScheduledTask -TaskName ${q(name)} | Out-Null; Start-ScheduledTask -TaskName ${q(name)}`);
     },

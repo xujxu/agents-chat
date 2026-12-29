@@ -7,6 +7,7 @@
 // server restores the latest snapshot if another server uploaded it.
 //
 // The agent only decides. scripts/service-watchdog.ps1 starts or stops the app to match `decision`.
+import { FAILOVER, FORCE } from './platform.mjs';
 import { ConflictError } from './blob.mjs';
 import { GuardError, readLatest } from './snapshots.mjs';
 
@@ -41,13 +42,13 @@ export async function claimLease({ store, host, now = () => new Date() }) {
   if (cur) {
     if (cur.lease.holder === host && !cur.lease.released) return { status: 'held', lease: cur.lease };
     throw new GuardError(`${cur.lease.holder} already holds the lease${cur.lease.released ? ' (released)' : ''}. ` +
-      'To move it to this server, run "failover.ps1 takeover" here.');
+      `To move it to this server, run "${FAILOVER} takeover" here.`);
   }
   const lease = { holder: host, epoch: 1, previousHolder: null, seq: 0, renewedAt: now().toISOString(), released: false };
   try {
     await writeLease(store, lease, null);
   } catch (err) {
-    if (err instanceof ConflictError) throw new GuardError('Another server created the lease at the same moment. Run "failover.ps1 status".');
+    if (err instanceof ConflictError) throw new GuardError(`Another server created the lease at the same moment. Run "${FAILOVER} status".`);
     throw err;
   }
   return { status: 'claimed', lease };
@@ -290,7 +291,7 @@ export function createAgent({
     }
     storageDownSince = null;
     if (!cur) {
-      say('No server holds the lease yet. Run "failover.ps1 claim" on the server that should serve.');
+      say(`No server holds the lease yet. Run "${FAILOVER} claim" on the server that should serve.`);
       return false;
     }
     if (cur.etag !== seenEtag) {
@@ -366,12 +367,12 @@ export function createAgent({
 
   async function takeover({ force }) {
     const cur = await readLease(store);
-    if (!cur) throw new GuardError('No server holds the lease yet. Run "failover.ps1 claim" on the server that should serve.');
+    if (!cur) throw new GuardError(`No server holds the lease yet. Run "${FAILOVER} claim" on the server that should serve.`);
     const { lease, etag } = cur;
     if (lease.holder === host && !lease.released) return `This server already holds the lease (epoch ${lease.epoch}).`;
     if (lease.holder !== host && !lease.released && !force && (await publicHealthy())) {
-      throw new GuardError(`${lease.holder} holds the lease and the public URL is healthy. Run "failover.ps1 handover" on ${lease.holder} instead, ` +
-        `or add -Force to take over anyway (changes on ${lease.holder} since its last snapshot are lost).`);
+      throw new GuardError(`${lease.holder} holds the lease and the public URL is healthy. Run "${FAILOVER} handover" on ${lease.holder} instead, ` +
+        `or add ${FORCE} to take over anyway (changes on ${lease.holder} since its last snapshot are lost).`);
     }
     const why = lease.holder === host ? 'Takeover requested; taking back the released lease.' : `Takeover requested${force ? ' (forced)' : ''}; taking the lease from ${lease.holder}.`;
     if (!(await acquire(lease, etag, why))) throw new GuardError('The lease changed at the same moment. Run takeover again.');

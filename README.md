@@ -171,7 +171,7 @@ With `-ImportFrom`, the task keeps its account, logon type, trigger and tunnel m
 
 #### Linux (systemd)
 
-Step-by-step guides: [First-time deployment on Linux](docs/deploy-linux.md) · [Updating on Linux](docs/update-linux.md).
+Step-by-step guides: [First-time deployment on Linux](docs/deploy-linux.md) · [Updating on Linux](docs/update-linux.md) · [Warm standby and automatic failover](docs/deploy-linux.md#optional-warm-standby-and-automatic-failover).
 
 The same commands with kebab-case flags; `--project-dir` can also come from `AGENTS_CHAT_PROJECT_DIR`.
 
