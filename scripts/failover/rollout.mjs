@@ -73,14 +73,22 @@ export async function recordHost(store, host, role, now = new Date()) {
   await store.put(`${HOSTS_PREFIX}${host}.json`, body, 'application/json');
 }
 
-/** The roles the servers recorded with enable-auto or disable-auto. */
-export async function readHosts(store) {
+/**
+ * The roles the servers recorded with enable-auto or disable-auto. By default a record that can't be read is
+ * skipped (for status); with `strict`, any read failure or damaged record throws.
+ */
+export async function readHosts(store, { strict = false } = {}) {
   const hosts = [];
   for (const name of await store.list(HOSTS_PREFIX)) {
+    let r = null;
     try {
-      const r = JSON.parse((await store.get(name))?.toString('utf8') ?? 'null');
-      if (r?.format === 1 && typeof r.host === 'string' && typeof r.role === 'string') hosts.push(r);
-    } catch { /* ignore a damaged record */ }
+      r = JSON.parse((await store.get(name))?.toString('utf8') ?? 'null');
+    } catch (err) {
+      if (strict) throw new Error(`can't read ${name}: ${err.message}`);
+      continue;
+    }
+    if (r?.format === 1 && typeof r.host === 'string' && typeof r.role === 'string') hosts.push(r);
+    else if (strict) throw new Error(`${name} is not a valid server record`);
   }
   return hosts;
 }
@@ -155,13 +163,28 @@ export async function planDisable({ store, host, role, force = false }) {
   if (cur.lease.released) {
     throw new GuardError('This server released the lease (a handover is running). Wait a minute, check "failover.ps1 status", then run this again on the server that holds it.');
   }
-  // A server set up by hand before these commands has no record, so it counts as on unless recorded off.
-  const records = new Map((await readHosts(store)).map((r) => [r.host, r.role]));
+  if (force) return { as: 'primary' };
+  // Fail closed: the holder goes last only with proof that every other server turned automatic failover off.
+  // A server set up by hand before these commands has no record and may never appear in the lease or the
+  // snapshots, so at least one other server must have recorded off.
+  let records;
+  try {
+    records = new Map((await readHosts(store, { strict: true })).map((r) => [r.host, r.role]));
+  } catch (err) {
+    throw new GuardError(`Can't read the server records in storage (${err.message}), so it isn't safe to turn automatic failover off here. ` +
+      'Check storage access, then try again.');
+  }
+  const off = (h) => records.get(h) === 'off' || records.get(h) === 'backup';
   const seen = new Set([...records.keys(), cur.lease.previousHolder, (await readLatest(store))?.host]);
-  const others = [...seen].filter((h) => h && h !== host && records.get(h) !== 'off' && records.get(h) !== 'backup');
-  if (others.length && !force) {
-    throw new GuardError(`${others.join(', ')} may still have automatic failover on. Run "failover.ps1 disable-auto" there first, then here. ` +
+  const others = [...seen].filter((h) => h && h !== host);
+  const on = others.filter((h) => !off(h));
+  if (on.length) {
+    throw new GuardError(`${on.join(', ')} may still have automatic failover on. Run "failover.ps1 disable-auto" there first, then here. ` +
       'Otherwise that server would take over and both would serve. If it no longer exists, add -Force.');
+  }
+  if (!others.length) {
+    throw new GuardError('No other server has recorded that automatic failover is off. Run "failover.ps1 disable-auto" on the standby first, then here. ' +
+      'Otherwise it would take over and both would serve. If there is no standby, add -Force.');
   }
   return { as: 'primary' };
 }

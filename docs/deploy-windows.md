@@ -364,9 +364,9 @@ that holds the lease:
 
 - **On the standby**, it stops and disables the task, then sets `FAILOVER_ROLE=off`.
 - **On the holder**, it sets `FAILOVER_ROLE=backup`. The app keeps serving and uploading snapshots.
-  The holder refuses until every other server it knows of has run `disable-auto`, because that
-  server would take over and both would serve. A server set up by hand, before these commands, counts
-  as on. Add `-Force` only if that server no longer exists.
+  The holder refuses until every other server has run `disable-auto` and recorded that it is off,
+  because a standby still on `auto` would take over and both would serve. It also refuses when it
+  can't read those records. Add `-Force` only if there is no other server.
 
 Each server records its role in `hosts/<computer name>.json` in the container; `failover.ps1 status`
 shows them.

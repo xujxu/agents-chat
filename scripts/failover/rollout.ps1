@@ -59,10 +59,20 @@ function Invoke-Update([string]$IfFailed, [scriptblock]$OnFail) {
     }
 }
 
-# Like restart.ps1, but leaves the task disabled.
+# Like restart.ps1, but leaves the task disabled. Exits if the task can't be disabled, before anything else
+# changes: an enabled task would start the app at the next boot.
 function Stop-AgentsChat {
     Write-Host "Stopping and disabling $TaskName..."
-    Disable-ScheduledTask -TaskName $TaskName | Out-Null
+    try {
+        Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host "Couldn't disable ${TaskName}: $($_.Exception.Message). Disable it by hand (Disable-ScheduledTask -TaskName $TaskName), then run this again."
+        exit 1
+    }
+    if ((Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State -ne 'Disabled') {
+        Write-Host "$TaskName is still enabled. Disable it by hand (Disable-ScheduledTask -TaskName $TaskName), then run this again."
+        exit 1
+    }
     $needle = $watchdog.ToLower()
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.ToLower().Contains($needle) } |

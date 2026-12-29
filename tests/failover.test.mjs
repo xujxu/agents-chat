@@ -1137,6 +1137,22 @@ describe('enable-auto and disable-auto', () => {
     await assert.rejects(planDisable({ store: manual, host: 'A', role: 'auto' }), /B may still have automatic failover on/);
     await recordHost(manual, 'B', 'off');
     assert.deepEqual(await planDisable({ store: manual, host: 'A', role: 'auto' }), { as: 'primary' });
+
+    // A record that can't be read (a storage error or a damaged blob) fails closed; -Force overrides.
+    const orig = manual.get;
+    manual.get = async (name) => { if (name.endsWith('B.json')) throw new Error('HTTP 503'); return orig(name); };
+    await assert.rejects(planDisable({ store: manual, host: 'A', role: 'auto' }), /Can't read the server records.*HTTP 503/);
+    assert.deepEqual(await planDisable({ store: manual, host: 'A', role: 'auto', force: true }), { as: 'primary' });
+    manual.get = orig;
+    await manual.put('hosts/B.json', Buffer.from('{"format":1}'), 'application/json');
+    await assert.rejects(planDisable({ store: manual, host: 'A', role: 'auto' }), /hosts\/B.json is not a valid server record/);
+
+    // A standby set up by hand that never held the lease nor uploaded a snapshot leaves no trace: refused.
+    const hidden = memoryStore();
+    await claimLease({ store: hidden, host: 'A' });
+    await recordHost(hidden, 'A', 'auto');
+    await assert.rejects(planDisable({ store: hidden, host: 'A', role: 'auto' }), /No other server has recorded.*disable-auto" on the standby first/);
+    assert.deepEqual(await planDisable({ store: hidden, host: 'A', role: 'auto', force: true }), { as: 'primary' });
   });
 
   test('waitSettled waits for the agent, the app and the public URL, and times out with the reason', async () => {
