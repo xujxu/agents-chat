@@ -257,11 +257,14 @@ export function hasCommand(cmd) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function waitHealthy(port, seconds) {
+/** Waits for /api/health. `standby()` returns a reason when the app is not meant to run here, which ends the wait. */
+export async function waitHealthy(port, seconds, { standby } = {}) {
   const url = `http://127.0.0.1:${port}/api/health`;
   const deadline = Date.now() + seconds * 1000;
   let last = 'no response';
   while (Date.now() < deadline) {
+    const reason = standby?.();
+    if (reason) return { standby: reason };
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
       if (res.ok) return await res.json();

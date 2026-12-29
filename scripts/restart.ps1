@@ -47,6 +47,9 @@ if ($WaitSeconds -le 0) {
     exit 0
 }
 
+$startedAt = (Get-Date).ToUniversalTime()
+# With FAILOVER_ROLE=auto (docs/deploy-windows.md "Automatic failover") the standby keeps the app stopped.
+$agentState = if ($watchdog) { Join-Path (Split-Path (Split-Path (Split-Path $watchdog))) 'failover\agent-state.json' } else { $null }
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while ((Get-Date) -lt $deadline) {
     try {
@@ -54,6 +57,15 @@ while ((Get-Date) -lt $deadline) {
         if ($r.StatusCode -eq 200) {
             Write-Host "Agents-Chat restarted (port $port, healthy)."
             exit 0
+        }
+    } catch { }
+    try {
+        if ($agentState -and (Test-Path $agentState)) {
+            $s = Get-Content -Raw $agentState | ConvertFrom-Json
+            if ($s.decision -eq 'standby' -and ([datetime]$s.updatedAt).ToUniversalTime() -ge $startedAt) {
+                Write-Host "Agents-Chat restarted as the failover standby; the app starts here only if this server takes over. ($($s.message))"
+                exit 0
+            }
         }
     } catch { }
     Start-Sleep -Seconds 2

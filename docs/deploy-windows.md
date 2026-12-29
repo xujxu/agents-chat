@@ -312,9 +312,72 @@ runs unless you turn it on.
 
 To move back, run the same steps the other way round.
 
+### Automatic failover
+
+With `FAILOVER_ROLE=auto` on both servers, they share a lease (`lease.json` in the same
+container). The server that holds the lease serves the app and uploads snapshots. The other
+server keeps its watchdog running but leaves the app stopped. A failover agent in each
+watchdog checks the lease every 30 seconds:
+
+- The holder renews the lease while its app is healthy. If the app stays unhealthy for 5
+  minutes, it stops renewing.
+- The standby takes over when the lease has not been renewed for `FAILOVER_TAKEOVER_MINUTES`
+  (10 by default) and the public URL (`DEV_TUNNEL_URL`/api/health) fails three checks in a
+  row. It restores the latest snapshot, uploads a fresh one, and then starts the app.
+- A server that sees the other one holding the lease stops its app within 30 seconds.
+
+**Setup.** First complete the one-time setup above on both servers. Both `.env.local` files
+must have the same `DEV_TUNNEL_URL`; `auto` refuses to run without it. Then:
+
+1. On the primary, claim the lease. This doesn't need `FAILOVER_ROLE=auto` yet:
+   `C:\agents-chat\current\scripts\failover.ps1 claim`
+   The claiming server keeps its own data, even if the latest snapshot came from the other server.
+2. On the primary, set `FAILOVER_ROLE=auto` and run `scripts\restart.ps1`.
+3. On the standby, set `FAILOVER_ROLE=auto` *before* running
+   `Enable-ScheduledTask -TaskName Agents-Chat-Startup` and `Start-ScheduledTask -TaskName Agents-Chat-Startup`.
+   It stays on standby.
+
+Don't change a standby's role away from `auto` while its task is enabled. With any other
+role, the watchdog starts the app.
+
+**Commands** (elevated PowerShell, in `C:\agents-chat\current\scripts`):
+
+| Command | What it does |
+|---|---|
+| `failover.ps1 status` | Shows the lease holder, the latest snapshot and what the local agent is doing. |
+| `failover.ps1 handover [-DrainSeconds 600]` | On the holder: waits for running agent replies (up to 10 minutes by default), stops the app, uploads a final snapshot and releases the lease. The other server takes over within a minute. If it doesn't within 2 minutes (for example, its task isn't running), this server takes the lease back and serves again. |
+| `failover.ps1 takeover [-Force]` | On the standby: takes the lease now. It is refused while the public URL is healthy unless you add `-Force`, which loses the holder's changes since its last snapshot. |
+
+Logs: `shared\logs\failover.log` (agent) and `service-watchdog.log` (app start and stop).
+While a server is on standby, `deploy.ps1` and `restart.ps1` install and restart as usual
+but skip the health check, because the app is meant to be stopped.
+
+**Limitations**
+
+- An unplanned takeover loses changes made since the last snapshot
+  (`FAILOVER_SNAPSHOT_MINUTES`). A planned `handover` loses nothing.
+- When the old holder comes back, or after `takeover -Force`, both servers can serve for up
+  to about 30 seconds before the old holder stops.
+- A holder that can't reach storage keeps serving while its app is healthy. The standby
+  doesn't take over while the public URL is healthy. If the holder's app is also unhealthy
+  for 5 minutes plus `FAILOVER_TAKEOVER_MINUTES`, the holder stops its app, because the
+  standby may have taken over, and it doesn't serve again until it can read the lease.
+- A server that starts while storage is unreachable serves only if it was serving when it
+  last read the lease (not after a handover, a step-down or an unfinished restore), after
+  two takeover periods, and only while the public URL is down.
+- Snapshots carry the lease epoch, and `latest.json` is replaced only if nobody published in
+  the meantime, so a server that lost the lease can't overwrite the new holder's snapshot.
+- If restoring a snapshot keeps failing, the server keeps retrying and doesn't serve or
+  renew the lease, so the other server can take it back.
+- The servers must have different computer names; the lease records the holder by name.
+- The standby takes over only when the holder stops renewing. If the holder's app is healthy
+  but its tunnel is down, the holder keeps renewing and the standby doesn't take over;
+  restart the tunnel or run `handover`.
+
 | Setting | Default | Meaning |
 |---|---|---|
-| `FAILOVER_ROLE` | `off` | `backup` uploads snapshots from this server. |
+| `FAILOVER_ROLE` | `off` | `backup` uploads snapshots from this server. `auto` turns on automatic failover (see above). |
+| `FAILOVER_TAKEOVER_MINUTES` | `10` | `auto` only: minutes without a lease renewal before the standby takes over (at least 3). |
 | `FAILOVER_STORAGE_ACCOUNT` | | Storage account name (required for `backup` and `failover.ps1`). |
 | `FAILOVER_CONTAINER` | `agents-chat-snapshots` | Container for the snapshots. |
 | `FAILOVER_SUBSCRIPTION` | Azure CLI default | Subscription id whose `az login` account is used. |

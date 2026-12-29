@@ -78,6 +78,12 @@ function Get-FailoverSettings {
     return $values
 }
 
+function Get-NodeExe {
+    $nodePathFile = Join-Path $ProjectDir 'node-path.txt'
+    if (Test-Path $nodePathFile) { return (Get-Content $nodePathFile -Raw).Trim() }
+    return 'node'
+}
+
 function Invoke-FailoverSnapshotIfDue {
     if ((Get-Date) -lt $script:FailoverNextCheck) { return }
     $script:FailoverNextCheck = (Get-Date).AddSeconds(60)
@@ -86,7 +92,7 @@ function Invoke-FailoverSnapshotIfDue {
         $role = if ($settings['FAILOVER_ROLE']) { $settings['FAILOVER_ROLE'].Trim().ToLower() } else { 'off' }
         if ($role -ne $script:FailoverRole) {
             $script:FailoverRole = $role
-            if ($role -eq 'backup' -or $role -eq 'off') { Write-ServiceLog "Failover role: $role" }
+            if ($role -in @('backup', 'off', 'auto')) { Write-ServiceLog "Failover role: $role" }
             else { Write-ServiceLog "Failover role '$role' is not supported; snapshots are off." }
         }
         if ($role -ne 'backup') { return }
@@ -98,9 +104,7 @@ function Invoke-FailoverSnapshotIfDue {
         if ((Get-Date) -lt $script:FailoverLastRun.AddMinutes($minutes)) { return }
         $script:FailoverLastRun = Get-Date
 
-        $nodeExe = 'node'
-        $nodePathFile = Join-Path $ProjectDir 'node-path.txt'
-        if (Test-Path $nodePathFile) { $nodeExe = (Get-Content $nodePathFile -Raw).Trim() }
+        $nodeExe = Get-NodeExe
         # cli.mjs writes its own results to logs\failover.log.
         $script:FailoverProc = Start-Process -FilePath $nodeExe `
             -ArgumentList @("`"$FailoverCli`"", 'snapshot', '--scheduled') `
@@ -112,6 +116,92 @@ function Invoke-FailoverSnapshotIfDue {
     }
 }
 
+# Automatic failover (docs/deploy-windows.md "Automatic failover"). With FAILOVER_ROLE=auto the watchdog
+# keeps `cli.mjs agent` running. The agent shares a lease with the other server and writes its decision
+# to agent-state.json; the app runs only while the decision is 'serve'. Other roles: the app always runs.
+$script:AutoFailover = $false
+$script:AgentProc = $null
+$script:AgentStartedAt = [datetime]::MinValue
+$script:AgentNextStart = [datetime]::MinValue
+$script:AgentDelay = $RestartDelaySeconds
+
+# Mirrors resolvePaths in failover\config.mjs, and the agent gets the same root, so both use one state file.
+function Get-FailoverRoot {
+    $parent = Split-Path -Parent $ProjectDir
+    if ((Split-Path -Leaf $ProjectDir) -eq 'current') { return $parent }
+    if ((Split-Path -Leaf $parent) -eq 'releases') { return (Split-Path -Parent $parent) }
+    return $ProjectDir
+}
+$FailoverRoot = Get-FailoverRoot
+$AgentStateFile = if (Test-Path (Join-Path $FailoverRoot 'shared')) {
+    Join-Path $FailoverRoot 'failover\agent-state.json'
+} else {
+    Join-Path $FailoverRoot '.failover\agent-state.json'
+}
+
+function Stop-FailoverAgent {
+    if ($script:AgentProc -and -not $script:AgentProc.HasExited) {
+        $null = Write-ServiceLog "Stopping the failover agent (PID $($script:AgentProc.Id))."
+        $null = Stop-ProcessTree -ProcessId $script:AgentProc.Id
+    }
+    $script:AgentProc = $null
+}
+
+# Returns $true when automatic failover is on, after making sure its agent is running.
+# Write-ServiceLog also writes to the pipeline, so log calls here use $null = to keep the return value clean.
+function Update-FailoverAgent {
+    $auto = $script:AutoFailover
+    try {
+        $role = (Get-FailoverSettings)['FAILOVER_ROLE']
+        $auto = ("$role".Trim().ToLower() -eq 'auto')
+    } catch { }
+    if ($auto -ne $script:AutoFailover) {
+        $script:AutoFailover = $auto
+        $null = Write-ServiceLog "Automatic failover: $(if ($auto) { 'on' } else { 'off' })"
+    }
+    if (-not $auto) {
+        $null = Stop-FailoverAgent
+        return $false
+    }
+    if ($script:AgentProc -and -not $script:AgentProc.HasExited) { return $true }
+    if ($script:AgentProc) {
+        $code = $null
+        try { $code = $script:AgentProc.ExitCode } catch { }
+        # A run longer than 5 minutes resets the backoff; exit code 0 is a planned restart (.env.local changed).
+        if ((Get-Date) -gt $script:AgentStartedAt.AddMinutes(5)) { $script:AgentDelay = if ($code -eq 0) { 2 } else { $RestartDelaySeconds } }
+        $null = Write-ServiceLog "Failover agent exited (ExitCode=$code); restarting it in $($script:AgentDelay) seconds."
+        $script:AgentNextStart = (Get-Date).AddSeconds($script:AgentDelay)
+        $script:AgentDelay = [Math]::Min([Math]::Max($script:AgentDelay * 2, $RestartDelaySeconds), $MaxBackoffSeconds)
+        $script:AgentProc = $null
+    }
+    if ((Get-Date) -lt $script:AgentNextStart) { return $true }
+    try {
+        # The agent writes its own log to logs\failover.log, and exits when this watchdog does.
+        $script:AgentProc = Start-Process -FilePath (Get-NodeExe) `
+            -ArgumentList @("`"$FailoverCli`"", 'agent', '--project-dir', "`"$FailoverRoot`"", '--parent-pid', $PID) `
+            -WorkingDirectory $ProjectDir `
+            -WindowStyle Hidden `
+            -PassThru
+        $script:AgentStartedAt = Get-Date
+        $null = Write-ServiceLog "Failover agent started. PID=$($script:AgentProc.Id)"
+    } catch {
+        $null = Write-ServiceLog "Failover agent could not start: $($_.Exception.Message)"
+        $script:AgentNextStart = (Get-Date).AddSeconds($MaxBackoffSeconds)
+    }
+    return $true
+}
+
+# 'serve', 'standby', or 'unknown' (no fresh answer from this watchdog's agent yet: keep things as they are).
+function Get-FailoverDecision {
+    if (-not (Update-FailoverAgent)) { return 'serve' }
+    if (-not $script:AgentProc) { return 'unknown' }
+    try {
+        $state = Get-Content -Raw -Path $AgentStateFile -ErrorAction Stop | ConvertFrom-Json
+        if ([int]$state.pid -eq $script:AgentProc.Id -and $state.decision -in @('serve', 'standby')) { return [string]$state.decision }
+    } catch { }
+    return 'unknown'
+}
+
 Write-ServiceLog 'Agents-Chat service watchdog starting...'
 Write-ServiceLog "User: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 Write-ServiceLog "ProjectDir: $ProjectDir"
@@ -120,6 +210,7 @@ $env:PATH = "C:\Program Files\nodejs;$env:LOCALAPPDATA\Microsoft\WinGet\Links;$e
 $env:AGENTS_CHAT_SERVICE = '1'
 
 $restartDelay = $RestartDelaySeconds
+$standingBy = $false
 while (-not (Test-Path $StopFile)) {
     if (-not (Test-Path $ProjectDir)) {
         Write-ServiceLog "Project directory missing: $ProjectDir. Retrying in $restartDelay seconds."
@@ -132,6 +223,21 @@ while (-not (Test-Path $StopFile)) {
         Start-Sleep -Seconds $restartDelay
         $restartDelay = [Math]::Min($restartDelay * 2, $MaxBackoffSeconds)
         continue
+    }
+
+    # With automatic failover, start the app only once this server's agent says to serve.
+    $decision = Get-FailoverDecision
+    if ($decision -ne 'serve') {
+        if (-not $standingBy) {
+            Write-ServiceLog "Automatic failover: not serving ($decision). See logs\failover.log."
+            $standingBy = $true
+        }
+        Start-Sleep -Seconds 5
+        continue
+    }
+    if ($standingBy) {
+        Write-ServiceLog 'Automatic failover: this server holds the lease; starting the app.'
+        $standingBy = $false
     }
 
     Stop-PortProcesses
@@ -153,6 +259,7 @@ while (-not (Test-Path $StopFile)) {
 
     Write-ServiceLog "start.ps1 process launched. PID=$($proc.Id)"
 
+    $toStandby = $false
     while (-not $proc.HasExited) {
         if (Test-Path $StopFile) {
             Write-ServiceLog 'Stop file detected; stopping child process tree.'
@@ -160,6 +267,13 @@ while (-not (Test-Path $StopFile)) {
             break
         }
         Invoke-FailoverSnapshotIfDue
+        if ((Get-FailoverDecision) -eq 'standby') {
+            Write-ServiceLog 'Automatic failover: this server no longer holds the lease; stopping the app.'
+            Stop-ProcessTree -ProcessId $proc.Id
+            Stop-PortProcesses
+            $toStandby = $true
+            break
+        }
         Start-Sleep -Seconds 5
         try { $proc.Refresh() } catch { break }
     }
@@ -169,10 +283,16 @@ while (-not (Test-Path $StopFile)) {
     Write-ServiceLog "start.ps1 process exited. ExitCode=$exitCode"
 
     if (Test-Path $StopFile) { break }
+    if ($toStandby) {
+        $standingBy = $true
+        $restartDelay = $RestartDelaySeconds
+        continue
+    }
 
     Write-ServiceLog "Watchdog restarting in $restartDelay seconds..."
     Start-Sleep -Seconds $restartDelay
     $restartDelay = [Math]::Min($restartDelay * 2, $MaxBackoffSeconds)
 }
 
+Stop-FailoverAgent
 Write-ServiceLog 'Agents-Chat service watchdog exiting.'

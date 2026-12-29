@@ -10,6 +10,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
+import { ConflictError } from './blob.mjs';
 
 const gzip = promisify(zlib.gzip);
 const gunzip = promisify(zlib.gunzip);
@@ -70,7 +71,7 @@ export function parseManifest(buf) {
   return m;
 }
 
-async function readLatest(store) {
+export async function readLatest(store) {
   const buf = await store.get('latest.json');
   return buf ? parseManifest(buf) : null;
 }
@@ -78,16 +79,31 @@ async function readLatest(store) {
 /**
  * Snapshot every *.db in dataDir and upload it unless nothing changed since the latest snapshot.
  * Reads the databases through SQLite (VACUUM INTO), so it is safe while the app is running and writing.
+ * Automatic failover passes the lease `epoch` (recorded in the manifest) and a `confirm` check that runs
+ * after the databases are uploaded and before the manifest, so a server that lost the lease publishes nothing.
+ * latest.json is then replaced only if it is still the version read at the start (and not from a newer
+ * epoch), so a delayed write from an old holder cannot replace a newer holder's snapshot. `expectLatest`
+ * refuses to publish unless latest.json still points at that snapshot (the one just restored here).
  */
-export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = false, force = false, keepDays = 7, keepCount = 20, log = () => {}, now = () => new Date() }) {
+export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = false, force = false, epoch, confirm, expectLatest, keepDays = 7, keepCount = 20, log = () => {}, now = () => new Date() }) {
   const names = fs.existsSync(dataDir) ? fs.readdirSync(dataDir).filter((n) => DB_NAME.test(n)).sort() : [];
   if (!names.length) throw new Error(`No databases found in ${dataDir}.`);
 
   // Refuse before doing any work if another server owns the snapshots.
-  const latest = await readLatest(store);
+  // With a lease epoch (automatic failover), keep the ETag so latest.json is only replaced if nobody
+  // published in the meantime: a holder that lost the lease must never overwrite the new holder's pointer.
+  const fenced = epoch !== undefined;
+  const got = fenced ? await store.getWithEtag('latest.json') : null;
+  const latest = fenced ? (got ? parseManifest(got.data) : null) : await readLatest(store);
   if (latest && latest.host !== host && !takeOver) {
     throw new GuardError(`The latest snapshot (${latest.id}) came from ${latest.host}, not ${host}. ` +
       'Only one server should upload snapshots. If this server is now the primary, run the snapshot once with --take-over.');
+  }
+  if (fenced && Number.isInteger(latest?.epoch) && latest.epoch > epoch) {
+    throw new GuardError(`The latest snapshot (${latest.id}) is from a newer lease (epoch ${latest.epoch}, this server's is ${epoch}).`);
+  }
+  if (expectLatest && latest?.id !== expectLatest) {
+    throw new GuardError(`The latest snapshot changed from ${expectLatest} to ${latest?.id ?? 'none'} after it was restored here.`);
   }
 
   // Each run gets its own folder, so a manual snapshot during a scheduled one cannot mix their files.
@@ -124,15 +140,27 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
       f.gzipSize = gz.length;
       uploaded += gz.length;
     }
+    if (confirm) await confirm();
     const manifest = Buffer.from(JSON.stringify({
       format: 1,
       id,
       host,
+      ...(epoch === undefined ? {} : { epoch }),
       createdAt: now().toISOString(),
       files: files.map(({ name, size, gzipSize, sha256: hash }) => ({ name, blob: `snapshots/${id}/${name}.gz`, size, gzipSize, sha256: hash })),
     }, null, 2));
     await store.put(`snapshots/${id}/manifest.json`, manifest, 'application/json');
-    await store.put('latest.json', manifest, 'application/json');
+    try {
+      await store.put('latest.json', manifest, 'application/json',
+        fenced ? (got ? { ifMatch: got.etag } : { ifNoneMatch: '*' }) : undefined);
+    } catch (err) {
+      if (!(err instanceof ConflictError)) throw err;
+      // A retried write can report a conflict with itself; only give up if someone else's snapshot is there.
+      if ((await readLatest(store))?.id !== id) {
+        await store.delete(`snapshots/${id}/manifest.json`).catch(() => {});
+        throw new GuardError('Another snapshot was published while this one was uploading, so this one was not published.');
+      }
+    }
     log(`Uploaded snapshot ${id} (${files.map((f) => `${f.name} ${f.size} bytes`).join(', ')}; ${uploaded} bytes compressed).`);
 
     const pruned = await pruneSnapshots({ store, keep: id, keepDays, keepCount, now });
@@ -180,7 +208,7 @@ export async function pruneSnapshots({ store, keep, keepDays, keepCount, now = (
 export async function restoreSnapshot({ store, dataDir, workDir, id, dryRun = false, isServiceRunning = async () => false, log = () => {}, now = () => new Date() }) {
   if (id && !SNAPSHOT_ID.test(id)) throw new Error(`Not a snapshot id: ${id}`);
   const buf = await store.get(id ? `snapshots/${id}/manifest.json` : 'latest.json');
-  if (!buf) throw new Error(id ? `Snapshot ${id} was not found (or is incomplete).` : 'No snapshot has been uploaded yet.');
+  if (!buf) throw Object.assign(new Error(id ? `Snapshot ${id} was not found (or is incomplete).` : 'No snapshot has been uploaded yet.'), { code: 'NO_SNAPSHOT' });
   const manifest = parseManifest(buf);
   log(`Restoring snapshot ${manifest.id} from ${manifest.host}, taken ${manifest.createdAt}.`);
 
