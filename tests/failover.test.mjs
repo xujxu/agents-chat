@@ -703,7 +703,7 @@ describe('automatic failover agent', () => {
     c.publicOverride = false;
     await c.run(30 * MIN);
     assert.deepEqual([a.decision(), b.decision()], ['unknown', 'unknown']);
-    assert.match(a.agent.state().message, /failover.ps1 claim/);
+    assert.match(a.agent.state().message, /failover\.(ps1|sh) claim/);
     const refused = await b.agent.handle({ id: 'r1', action: 'takeover', force: true });
     assert.equal(refused.ok, false);
     assert.match(refused.message, /No server holds the lease yet/);
@@ -1084,7 +1084,7 @@ describe('enable-auto and disable-auto', () => {
     const id = snapshotId(new Date(Date.UTC(2026, 0, 1)));
     await store.put('latest.json', Buffer.from(JSON.stringify({ format: 1, id, host: 'B', createdAt: '2026-01-01T00:00:00Z',
       files: [{ name: 'chats.db', blob: `snapshots/${id}/chats.db.gz`, size: 1, sha256: '0'.repeat(64) }] })), 'application/json');
-    await assert.rejects(planEnable({ store, host: 'A', env: ENV, localOk: yes, publicOk: yes }), /came from B, so B may have newer data.*add -Force/);
+    await assert.rejects(planEnable({ store, host: 'A', env: ENV, localOk: yes, publicOk: yes }), /came from B, so B may have newer data.*add (-Force|--force)/);
     assert.equal((await planEnable({ store, host: 'A', env: ENV, force: true, localOk: yes, publicOk: yes })).as, 'primary');
 
     // Once A holds the lease, re-running it there keeps A the primary (no claim), even with B's snapshot latest.

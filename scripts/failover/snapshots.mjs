@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
-import Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import { ConflictError } from './blob.mjs';
 
 const gzip = promisify(zlib.gzip);
@@ -46,8 +46,17 @@ function moveFile(from, to) {
   }
 }
 
+// Loaded only to take or check a snapshot, so status, list and the enable-auto/disable-auto phases also run from a
+// checkout without node_modules (failover.sh and rollout.sh run the checkout's cli.mjs).
+const require = createRequire(import.meta.url);
+let Database;
+function openDatabase(file) {
+  Database ??= require('better-sqlite3');
+  return new Database(file, { readonly: true, fileMustExist: true });
+}
+
 function checkDatabase(file, pragma) {
-  const db = new Database(file, { readonly: true, fileMustExist: true });
+  const db = openDatabase(file);
   try {
     const rows = db.pragma(pragma, { simple: false });
     const result = rows.map((r) => Object.values(r)[0]).join('; ');
@@ -113,7 +122,7 @@ export async function takeSnapshot({ store, dataDir, workDir, host, takeOver = f
     const files = [];
     for (const name of names) {
       const out = path.join(tmp, name);
-      const db = new Database(path.join(dataDir, name), { readonly: true, fileMustExist: true });
+      const db = openDatabase(path.join(dataDir, name));
       try {
         db.prepare('VACUUM INTO ?').run(out);
       } finally {
