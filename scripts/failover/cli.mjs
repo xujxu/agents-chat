@@ -4,6 +4,7 @@
 //
 // Run it through scripts/failover.ps1. The service watchdog runs `snapshot --scheduled` when
 // FAILOVER_ROLE=backup is set in .env.local, and keeps `agent` running when FAILOVER_ROLE=auto.
+import { ADMIN_SHELL, FAILOVER, FAILOVER_LOG, RESTART_SERVICE, SERVICE, SKIP_UPDATE, START_SERVICE, UPDATE_SCRIPT } from './platform.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,7 +21,7 @@ const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const TICK_MS = 30_000;
 const COMMANDS = ['snapshot', 'restore', 'list', 'status', 'claim', 'handover', 'takeover', 'agent', 'enable-auto', 'disable-auto'];
-const USAGE = `Usage: scripts/failover.ps1 <command> [options]
+const USAGE = `Usage: scripts/${FAILOVER} <command> [options]
 
   snapshot   Upload a snapshot of the databases now (skipped when nothing changed).
   restore    Download the latest snapshot (or --snapshot <id>), verify it, and replace the
@@ -37,10 +38,10 @@ Automatic failover (FAILOVER_ROLE=auto):
   enable-auto   Turn automatic failover on here: run it on the primary first, then on the
                 standby. Updates this server, then claims the lease (primary) or checks
                 that the primary renews it (standby), sets FAILOVER_ROLE=auto and waits
-                until this server serves or stands by. Elevated PowerShell only.
-  disable-auto  Turn it off here: on the standby first (stops and disables its task, sets
+                until this server serves or stands by. Run it from ${ADMIN_SHELL}.
+  disable-auto  Turn it off here: on the standby first (stops and disables its service, sets
                 FAILOVER_ROLE=off), then on the primary (FAILOVER_ROLE=backup; it keeps
-                serving). Elevated PowerShell only.
+                serving). Run it from ${ADMIN_SHELL}.
 
 Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver, -DrainSeconds, -SkipUpdate):
   --project-dir <dir>  Deployment root that contains shared/ (default: the root this script
@@ -52,7 +53,7 @@ Options (in PowerShell: -ProjectDir, -Snapshot, -DryRun, -Force, -TakeOver, -Dra
                        enable-auto: become the primary although the latest snapshot came
                        from another server. disable-auto: turn the primary off although
                        another server still has auto on.
-  -SkipUpdate          enable-auto: don't run update.ps1 first.
+  --skip-update        enable-auto: don't run ${UPDATE_SCRIPT} first.
   --drain-seconds <n>  handover: how long to wait for running replies (default 600).
   --take-over          snapshot: upload even though the latest snapshot came from another
                        server (use once after this server became the primary).
@@ -229,7 +230,7 @@ async function main(argv) {
       }
       epoch = cur?.lease.epoch;
       if (cur && readJson(paths.stateFile)?.dataEpoch !== epoch) {
-        throw new GuardError('This server holds the lease but is not serving yet (restoring), so its data is not current. See "failover.ps1 status".');
+        throw new GuardError(`This server holds the lease but is not serving yet (restoring), so its data is not current. See "${FAILOVER} status".`);
       }
       if (cur) {
         confirm = async () => {
@@ -266,7 +267,7 @@ async function main(argv) {
     isServiceRunning: () => isHealthy(paths.port),
     log,
   });
-  if (!values['dry-run']) log('Start the service when ready (scripts\\restart.ps1, or Start-ScheduledTask Agents-Chat-Startup).');
+  if (!values['dry-run']) log(`Start the service when ready (${START_SERVICE}).`);
   return 0;
 }
 
@@ -341,7 +342,7 @@ async function runAgent({ paths, config, store, host, log, parentPid }) {
 
 async function sendRequest({ paths, action, force, drainSeconds }) {
   const agent = liveAgentState(paths);
-  if (!agent) throw new GuardError('The failover agent is not running here. Is the Agents-Chat task running with FAILOVER_ROLE=auto?');
+  if (!agent) throw new GuardError(`The failover agent is not running here. Is ${SERVICE} running with FAILOVER_ROLE=auto?`);
   const id = crypto.randomUUID();
   writeJsonAtomic(paths.requestFile, { id, action, force, drainSeconds, at: new Date().toISOString() });
   process.stdout.write(`Asked the failover agent (pid ${agent.pid}) to ${action === 'handover' ? 'hand over' : 'take over'}...\n`);
@@ -359,10 +360,10 @@ async function sendRequest({ paths, action, force, drainSeconds }) {
       process.stdout.write(`  ${shown}\n`);
     }
     if (state && (state.pid !== agent.pid || !processAlive(state.pid))) {
-      throw new Error('The failover agent stopped or restarted before answering. Run "failover.ps1 status", and see logs\\failover.log.');
+      throw new Error(`The failover agent stopped or restarted before answering. Run "${FAILOVER} status", and see ${FAILOVER_LOG}.`);
     }
   }
-  throw new Error('Timed out waiting for the failover agent. See logs\\failover.log.');
+  throw new Error(`Timed out waiting for the failover agent. See ${FAILOVER_LOG}.`);
 }
 
 // enable-auto / disable-auto, one phase per run (see rollout.mjs). scripts/failover/rollout.ps1 shows each
@@ -374,7 +375,7 @@ async function rollout({ command, values, paths, config, env, store, host }) {
     return 0;
   };
   const { phase, as } = values;
-  if (!['check', 'apply', 'wait'].includes(phase)) throw new ConfigError(`Run "failover.ps1 ${command}" from an elevated PowerShell.`);
+  if (!['check', 'apply', 'wait'].includes(phase)) throw new ConfigError(`Run "${FAILOVER} ${command}" from ${ADMIN_SHELL}.`);
   if (phase !== 'check' && !['primary', 'standby'].includes(as)) throw new ConfigError('--as must be primary or standby.');
   if (phase !== 'wait' && deployLockHeld(paths.deployLock)) throw new GuardError('A deployment is running (deploy.lock is held). Retry when it finishes.');
   const localOk = async () => (await localHealth(paths.port)).ok;
@@ -417,7 +418,7 @@ async function rollout({ command, values, paths, config, env, store, host }) {
     if (as === 'primary' || values['skip-update']) {
       const scripts = paths.deployLock ? path.join(paths.root, 'current', 'scripts') : path.join(paths.root, 'scripts');
       if (!fs.existsSync(path.join(scripts, 'failover', 'lease.mjs'))) {
-        throw new GuardError(`The release in ${scripts} has no automatic failover. Run enable-auto without -SkipUpdate.`);
+        throw new GuardError(`The release in ${scripts} has no automatic failover. Run enable-auto without ${SKIP_UPDATE}.`);
       }
     }
     if (plan.claim) {
@@ -451,7 +452,7 @@ async function rollout({ command, values, paths, config, env, store, host }) {
   const cur = await readLease(store);
   if (cur?.lease.holder === host && !cur.lease.released) {
     throw new GuardError('This server took the lease just before its task stopped, so it is not serving now. ' +
-      'To serve again, run restart.ps1 here (FAILOVER_ROLE is still auto). Run disable-auto on the other server first.');
+      `To serve again, run ${RESTART_SERVICE} here (FAILOVER_ROLE is still auto). Run disable-auto on the other server first.`);
   }
   await setRole('off');
   return reply({ as });
@@ -462,7 +463,7 @@ async function showStatus({ paths, config, store, host }) {
   out(`This server:     ${host} (FAILOVER_ROLE=${config.role})`);
   try {
     const cur = await readLease(store);
-    if (!cur) out('Lease:           none yet (run "failover.ps1 claim" on the primary)');
+    if (!cur) out(`Lease:           none yet (run "${FAILOVER} claim" on the primary)`);
     else {
       const l = cur.lease;
       out(`Lease:           ${l.holder}${l.holder === host ? ' (this server)' : ''}, epoch ${l.epoch}, ` +

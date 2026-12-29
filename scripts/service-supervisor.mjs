@@ -1,0 +1,287 @@
+#!/usr/bin/env node
+// Linux service entry for automatic failover and scheduled snapshots (docs/deploy-linux.md "Automatic failover").
+// scripts/run-release.sh runs it instead of server.js when FAILOVER_ROLE is auto or backup; with other roles the
+// service runs server.js directly, as before. It does what scripts/service-watchdog.ps1 does on Windows:
+// - re-reads FAILOVER_ROLE from .env.local every few seconds, so enable-auto and disable-auto need no restart;
+// - auto: keeps `failover/cli.mjs agent` running, and runs the app (and the dev tunnel, when DEV_TUNNEL_NAME is
+//   set) only while the agent's decision is 'serve'; on 'standby' it stops them;
+// - backup: runs the app, and `cli.mjs snapshot --scheduled` every FAILOVER_SNAPSHOT_MINUTES;
+// - any other role: runs the app.
+// It restarts children that exit, with backoff, and stops them all when systemd stops the service.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readEnvFile, resolvePaths } from './failover/config.mjs';
+
+const STOP_GRACE_MS = 15_000;
+
+// One child process, started in its own process group so stopping it also stops whatever it started
+// (the app starts the agents' processes). systemd still sees them all: they stay in the service's cgroup.
+function createChild(name, log) {
+  let proc = null;
+  let exited = null;
+  const c = {
+    name,
+    startedAt: 0,
+    exitedAt: 0,
+    exitCode: null,
+    // Set when the child exited by itself, not because stop() was called.
+    crashed: false,
+    get pid() {
+      return proc?.pid ?? null;
+    },
+    get running() {
+      return Boolean(proc);
+    },
+    start([cmd, args, opts = {}]) {
+      const child = spawn(cmd, args, { stdio: 'inherit', detached: true, ...opts });
+      proc = child;
+      c.startedAt = Date.now();
+      c.crashed = false;
+      exited = new Promise((resolve) => {
+        const done = (code, signal) => {
+          if (proc !== child) return resolve();
+          proc = null;
+          c.exitedAt = Date.now();
+          c.exitCode = code ?? signal;
+          c.crashed = !child.stopping;
+          resolve();
+        };
+        child.once('exit', done);
+        child.once('error', (err) => {
+          log(`${name} could not start: ${err.message}`);
+          done(null, 'error');
+        });
+      });
+      log(`${name} started. PID=${child.pid ?? '?'}`);
+    },
+    async stop() {
+      const child = proc;
+      if (!child) return;
+      child.stopping = true;
+      log(`Stopping ${name} (PID ${child.pid}).`);
+      const signal = (sig) => {
+        try {
+          process.kill(-child.pid, sig);
+        } catch {
+          try {
+            child.kill(sig);
+          } catch { /* already gone */ }
+        }
+      };
+      signal('SIGTERM');
+      const timer = setTimeout(() => signal('SIGKILL'), STOP_GRACE_MS);
+      await exited;
+      clearTimeout(timer);
+      // Children of the group that ignored SIGTERM.
+      signal('SIGKILL');
+    },
+  };
+  return c;
+}
+
+/**
+ * Runs the service loop until stop() is called. Commands are [cmd, args, spawnOptions] (injectable for tests).
+ * Returns { stop, done }.
+ */
+export function supervise({
+  envFile,
+  stateFile,
+  appCommand,
+  agentCommand,
+  snapshotCommand,
+  tunnelCommand = (name, settings) => [String(settings.DEV_TUNNEL_BIN || '').trim() || 'devtunnel', ['host', name]],
+  pollMs = 5000,
+  snapshotCheckMs = 60_000,
+  restartDelayMs = 10_000,
+  maxBackoffMs = 120_000,
+  quickRestartMs = 2000,
+  log = (msg) => process.stdout.write(`[${new Date().toISOString()}] [supervisor] ${msg}\n`),
+}) {
+  const app = createChild('The app', log);
+  const agent = createChild('The failover agent', log);
+  const tunnel = createChild('The dev tunnel', log);
+  const snapshot = createChild('The scheduled snapshot', log);
+  let stopping = false;
+  let wake = null;
+  let role = null;
+  let env = {};
+  let standingBy = false;
+  let appDelay = restartDelayMs;
+  let appNextStart = 0;
+  let agentDelay = restartDelayMs;
+  let agentNextStart = 0;
+  let tunnelNextStart = 0;
+  let snapshotNextCheck = Date.now() + snapshotCheckMs;
+  let snapshotLastRun = 0;
+
+  const backoff = (d) => Math.min(Math.max(d * 2, restartDelayMs), maxBackoffMs);
+
+  function readSettings() {
+    try {
+      env = readEnvFile(envFile);
+    } catch (err) {
+      log(`Could not read ${envFile}: ${err.message}. Keeping the previous settings.`);
+    }
+    const next = String(env.FAILOVER_ROLE || 'off').trim().toLowerCase();
+    if (next !== role) {
+      role = next;
+      log(['off', 'backup', 'auto'].includes(role) ? `Failover role: ${role}` : `Failover role '${role}' is not supported; it works as off.`);
+    }
+  }
+
+  // 'serve', 'standby', or 'unknown' (no fresh answer from this supervisor's agent yet: keep things as they are).
+  function decision() {
+    if (role !== 'auto') return 'serve';
+    if (!agent.running) return 'unknown';
+    try {
+      const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (s.pid === agent.pid && (s.decision === 'serve' || s.decision === 'standby')) return s.decision;
+    } catch { /* not written yet */ }
+    return 'unknown';
+  }
+
+  async function updateAgent() {
+    if (role !== 'auto') {
+      await agent.stop();
+      return;
+    }
+    if (agent.running) return;
+    if (agent.crashed && agent.exitedAt > (agent.handledExit ?? 0)) {
+      // A run longer than 5 minutes resets the backoff; exit code 0 is a planned restart (.env.local changed).
+      if (agent.exitedAt - agent.startedAt > 5 * 60_000) agentDelay = agent.exitCode === 0 ? quickRestartMs : restartDelayMs;
+      log(`The failover agent exited (ExitCode=${agent.exitCode}); restarting it in ${Math.round(agentDelay / 1000)} seconds.`);
+      agentNextStart = Date.now() + agentDelay;
+      agentDelay = backoff(agentDelay);
+      agent.handledExit = agent.exitedAt;
+    }
+    if (Date.now() < agentNextStart) return;
+    agent.start(agentCommand());
+  }
+
+  async function updateApp(d) {
+    if (d === 'standby') {
+      if (!standingBy) log('Automatic failover: this server does not hold the lease; the app stays stopped. See logs/failover.log.');
+      standingBy = true;
+      if (app.running || tunnel.running) {
+        await app.stop();
+        await tunnel.stop();
+        appDelay = restartDelayMs;
+        appNextStart = 0;
+      }
+      return;
+    }
+    if (d !== 'serve') {
+      if (!app.running && !standingBy) {
+        log('Automatic failover: waiting for the failover agent before starting the app. See logs/failover.log.');
+        standingBy = true;
+      }
+      return;
+    }
+    if (standingBy) {
+      log(role === 'auto' ? 'Automatic failover: this server holds the lease; starting the app.' : 'Starting the app.');
+      standingBy = false;
+    }
+    if (!app.running) {
+      if (app.crashed && app.exitedAt > (app.handledExit ?? 0)) {
+        if (app.exitedAt - app.startedAt > 5 * 60_000) appDelay = restartDelayMs;
+        log(`The app exited (ExitCode=${app.exitCode}); restarting it in ${Math.round(appDelay / 1000)} seconds.`);
+        appNextStart = Date.now() + appDelay;
+        appDelay = backoff(appDelay);
+        app.handledExit = app.exitedAt;
+      }
+      if (Date.now() >= appNextStart) app.start(appCommand());
+    }
+    const tunnelName = role === 'auto' ? String(env.DEV_TUNNEL_NAME || '').trim() : '';
+    if (!tunnelName) {
+      await tunnel.stop();
+    } else if (!tunnel.running && app.running) {
+      if (tunnel.crashed && tunnel.exitedAt > (tunnel.handledExit ?? 0)) {
+        log(`The dev tunnel exited (ExitCode=${tunnel.exitCode}); restarting it in ${Math.round(restartDelayMs / 1000)} seconds.`);
+        tunnelNextStart = Date.now() + restartDelayMs;
+        tunnel.handledExit = tunnel.exitedAt;
+      }
+      if (Date.now() >= tunnelNextStart) tunnel.start(tunnelCommand(tunnelName, env));
+    }
+  }
+
+  function updateSnapshots() {
+    if (Date.now() < snapshotNextCheck) return;
+    snapshotNextCheck = Date.now() + snapshotCheckMs;
+    if (role !== 'backup' || !app.running || snapshot.running) return;
+    const configured = Number(env.FAILOVER_SNAPSHOT_MINUTES);
+    const minutes = Number.isInteger(configured) && configured >= 5 ? configured : 15;
+    if (snapshotLastRun && Date.now() < snapshotLastRun + minutes * 60_000) return;
+    snapshotLastRun = Date.now();
+    // cli.mjs writes its own results to logs/failover.log.
+    snapshot.start(snapshotCommand());
+  }
+
+  async function loop() {
+    log(`Starting (PID ${process.pid}). Settings: ${envFile}`);
+    while (!stopping) {
+      try {
+        readSettings();
+        await updateAgent();
+        if (stopping) break;
+        await updateApp(decision());
+        updateSnapshots();
+      } catch (err) {
+        log(`Unexpected error: ${err.stack || err.message}`);
+      }
+      if (stopping) break;
+      await new Promise((r) => {
+        wake = r;
+        setTimeout(r, pollMs);
+      });
+    }
+    await Promise.all([app.stop(), tunnel.stop(), snapshot.stop()]);
+    await agent.stop();
+    log('Stopped.');
+  }
+
+  const done = loop();
+  return {
+    done,
+    async stop() {
+      stopping = true;
+      wake?.();
+      await done;
+    },
+  };
+}
+
+async function main() {
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  const releaseDir = path.dirname(scriptsDir);
+  const paths = resolvePaths({ scriptsDir });
+  const node = process.execPath;
+  const cli = path.join(scriptsDir, 'failover', 'cli.mjs');
+  const opts = { cwd: releaseDir };
+  const s = supervise({
+    envFile: paths.envFile,
+    stateFile: paths.stateFile,
+    appCommand: () => [node, ['server.js'], opts],
+    agentCommand: () => [node, [cli, 'agent', '--project-dir', paths.root, '--parent-pid', String(process.pid)], opts],
+    snapshotCommand: () => [node, [cli, 'snapshot', '--scheduled', '--project-dir', paths.root], opts],
+  });
+  let signals = 0;
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+      if (++signals > 1) process.exit(1);
+      s.stop();
+    });
+  }
+  await s.done;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then(
+    () => process.exit(0),
+    (err) => {
+      process.stderr.write(`[supervisor] ${err.stack || err.message}\n`);
+      process.exit(1);
+    },
+  );
+}

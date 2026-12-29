@@ -138,6 +138,36 @@ git -C "$ROOT/repo" branch -f t-v4 "$V3"
 d update --revision t-v4 --no-install
 wait_version "$V4"
 
+step "8. FAILOVER_ROLE=backup runs the app through service-supervisor.mjs"
+envf="$ROOT/shared/.env.local"
+cp "$envf" "$T/env.before-failover"
+printf 'FAILOVER_ROLE=backup\nFAILOVER_STORAGE_ACCOUNT=e2efake\nDEV_TUNNEL_URL=http://127.0.0.1:%s\n' "$PORT" >> "$envf"
+main_cmd() { tr '\0' ' ' < "/proc/$(systemctl show -p MainPID --value agents-chat)/cmdline"; }
+systemctl restart agents-chat
+wait_version "$V4"
+main_cmd | grep -q 'service-supervisor\.mjs' || fail "the supervisor should run the app with FAILOVER_ROLE=backup: $(main_cmd)"
+
+step "8b. failover.sh: status, and disable-auto when automatic failover is off"
+"$SRC/scripts/failover.sh" status > "$T/fo-status.log" 2>&1 || { cat "$T/fo-status.log"; fail "failover.sh status"; }
+grep -q 'FAILOVER_ROLE=backup' "$T/fo-status.log" || { cat "$T/fo-status.log"; fail "failover.sh status output"; }
+"$SRC/scripts/failover.sh" disable-auto > "$T/fo-disable.log" 2>&1 || { cat "$T/fo-disable.log"; fail "failover.sh disable-auto"; }
+grep -q 'nothing to do' "$T/fo-disable.log" || { cat "$T/fo-disable.log"; fail "disable-auto with FAILOVER_ROLE=backup"; }
+wait_version "$V4"
+
+step "8c. FAILOVER_ROLE=auto: the app stays stopped while the failover agent can't get the lease"
+sed -i 's/^FAILOVER_ROLE=.*/FAILOVER_ROLE=auto/' "$envf"
+systemctl restart agents-chat
+sleep 20
+if version > /dev/null 2>&1; then fail "the app serves without the failover lease"; fi
+systemctl is-active --quiet agents-chat || fail "the service should keep running and stand by"
+journalctl -u agents-chat -n 200 --no-pager | grep -q 'Failover role: auto' || fail "the supervisor did not log the auto role"
+
+step "8d. back to FAILOVER_ROLE=off: server.js runs directly again"
+cp "$T/env.before-failover" "$envf"
+systemctl restart agents-chat
+wait_version "$V4"
+if main_cmd | grep -q 'service-supervisor\.mjs'; then fail "the supervisor should not run with FAILOVER_ROLE=off"; fi
+
 step "retention: at most 3 releases"
 [[ $(ls "$ROOT/releases" | wc -l) -le 3 ]] || fail "more than 3 releases kept"
 

@@ -5,6 +5,7 @@
 // Order matters because the watchdog starts the app whenever FAILOVER_ROLE is not auto:
 // - on: the primary first (it claims the lease and keeps serving), then the standby (auto before its task starts);
 // - off: the standby first (stop its task before changing its role), then the primary (back to backup).
+import { FAILOVER, FAILOVER_LOG, FORCE, SERVICE_LOG } from './platform.mjs';
 import fs from 'node:fs';
 import { loadConfig } from './config.mjs';
 import { readLease } from './lease.mjs';
@@ -100,7 +101,7 @@ async function holderRenews({ store, cur, waitMs, pollMs, sleep, mono }) {
     await sleep(pollMs);
     const now = await readLease(store);
     if (!now || now.lease.holder !== cur.lease.holder || now.lease.epoch !== cur.lease.epoch || now.lease.released) {
-      throw new GuardError('The lease changed while checking it (a handover or takeover is running). Run "failover.ps1 status", then try again.');
+      throw new GuardError(`The lease changed while checking it (a handover or takeover is running). Run "${FAILOVER} status", then try again.`);
     }
     if (now.etag !== cur.etag) return true;
   }
@@ -123,17 +124,17 @@ export async function planEnable({
   loadConfig({ ...env, FAILOVER_ROLE: 'auto' });
   const cur = await readLease(store);
   if (cur?.lease.released) {
-    throw new GuardError(`${cur.lease.holder} released the lease (a handover is running). Wait a minute, check "failover.ps1 status", then run this again.`);
+    throw new GuardError(`${cur.lease.holder} released the lease (a handover is running). Wait a minute, check "${FAILOVER} status", then run this again.`);
   }
   if (!cur || cur.lease.holder === host) {
     if (!(await localOk())) {
-      throw new GuardError('The app on this server is not healthy, so it cannot be the primary. Fix it first (see logs\\service-watchdog.log), then run this again.');
+      throw new GuardError(`The app on this server is not healthy, so it cannot be the primary. Fix it first (see ${SERVICE_LOG}), then run this again.`);
     }
     if (!cur && !force) {
       const latest = await readLatest(store);
       if (latest && latest.host !== host) {
         throw new GuardError(`The latest snapshot (${latest.id}) came from ${latest.host}, so ${latest.host} may have newer data. ` +
-          `If ${latest.host} is serving, run enable-auto there first. To make this server the primary with its own data, add -Force.`);
+          `If ${latest.host} is serving, run enable-auto there first. To make this server the primary with its own data, add ${FORCE}.`);
       }
     }
     return { as: 'primary', claim: !cur };
@@ -147,7 +148,7 @@ export async function planEnable({
   progress(`${holder} holds the lease; checking that it renews it (up to ${Math.round(renewWaitMs / 1000)} seconds)...`);
   if (!(await holderRenews({ store, cur, waitMs: renewWaitMs, pollMs, sleep, mono }))) {
     throw new GuardError(`${holder} holds the lease but did not renew it within ${Math.round(renewWaitMs / 1000)} seconds, so automatic failover is not running there. ` +
-      `Run "failover.ps1 enable-auto" on ${holder} first.`);
+      `Run "${FAILOVER} enable-auto" on ${holder} first.`);
   }
   return { as: 'standby', holder };
 }
@@ -161,7 +162,7 @@ export async function planDisable({ store, host, role, force = false }) {
   const cur = await readLease(store);
   if (!cur || cur.lease.holder !== host) return { as: 'standby', holder: cur?.lease.holder ?? null };
   if (cur.lease.released) {
-    throw new GuardError('This server released the lease (a handover is running). Wait a minute, check "failover.ps1 status", then run this again on the server that holds it.');
+    throw new GuardError(`This server released the lease (a handover is running). Wait a minute, check "${FAILOVER} status", then run this again on the server that holds it.`);
   }
   if (force) return { as: 'primary' };
   // Fail closed: the holder goes last only with proof that every other server turned automatic failover off.
@@ -179,12 +180,12 @@ export async function planDisable({ store, host, role, force = false }) {
   const others = [...seen].filter((h) => h && h !== host);
   const on = others.filter((h) => !off(h));
   if (on.length) {
-    throw new GuardError(`${on.join(', ')} may still have automatic failover on. Run "failover.ps1 disable-auto" there first, then here. ` +
-      'Otherwise that server would take over and both would serve. If it no longer exists, add -Force.');
+    throw new GuardError(`${on.join(', ')} may still have automatic failover on. Run "${FAILOVER} disable-auto" there first, then here. ` +
+      `Otherwise that server would take over and both would serve. If it no longer exists, add ${FORCE}.`);
   }
   if (!others.length) {
-    throw new GuardError('No other server has recorded that automatic failover is off. Run "failover.ps1 disable-auto" on the standby first, then here. ' +
-      'Otherwise it would take over and both would serve. If there is no standby, add -Force.');
+    throw new GuardError(`No other server has recorded that automatic failover is off. Run "${FAILOVER} disable-auto" on the standby first, then here. ` +
+      `Otherwise it would take over and both would serve. If there is no standby, add ${FORCE}.`);
   }
   return { as: 'primary' };
 }
@@ -223,7 +224,7 @@ export async function waitSettled({
     } else {
       return 'The failover agent stopped and the app keeps running.';
     }
-    if (mono() >= until) throw new Error(`Not settled after ${Math.round(waitMs / 1000)} seconds: ${last}. See logs\\failover.log and logs\\service-watchdog.log.`);
+    if (mono() >= until) throw new Error(`Not settled after ${Math.round(waitMs / 1000)} seconds: ${last}. See ${FAILOVER_LOG} and ${SERVICE_LOG}.`);
     await sleep(pollMs);
   }
 }

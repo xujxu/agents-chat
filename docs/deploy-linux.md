@@ -200,6 +200,97 @@ A GitHub OAuth app has a single callback URL. If you change `NEXTAUTH_URL` (for
 example to a tunnel or HTTPS address), update the callback URL as well, or create
 a separate OAuth app for each address.
 
+## Optional: warm standby and automatic failover
+
+A second server (the *standby*) can take over if this one (the *primary*) fails. It works
+the same way as on Windows, and the two servers can be any mix of Windows and Linux. Read
+[Warm standby (failover)](deploy-windows.md#optional-warm-standby-failover) and
+[Automatic failover](deploy-windows.md#automatic-failover) first for how it works, its
+limitations and all `FAILOVER_*` settings. This section covers what is different on Linux.
+
+With `FAILOVER_ROLE=backup` or `auto`, the service runs `scripts/service-supervisor.mjs`,
+which starts the app and, for `auto`, the failover agent. With `off` (the default) the
+service runs the app directly, as before. Run the commands below from `~/agents-chat`
+after `git pull`. They find the deployment root from the `agents-chat` unit, and run as
+the service user.
+
+**One-time setup**
+
+1. Create the storage account and container (step 1 of the Windows guide). On each
+   server, install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-linux)
+   and sign in **as the service user**, because the service runs `az` as that user:
+
+   ```bash
+   az login                     # when the service runs as you (--user "$USER")
+   sudo az login                # when it runs as root
+   ```
+
+2. Add these lines to `/opt/agents-chat/shared/.env.local` on both servers:
+
+   ```
+   FAILOVER_STORAGE_ACCOUNT=<storage account>
+   FAILOVER_SUBSCRIPTION=<subscription id>
+   DEV_TUNNEL_URL=https://<the public URL both servers serve>
+   ```
+
+   Only the server that serves may receive traffic on the public URL. To host a dev
+   tunnel from the service, add `DEV_TUNNEL_NAME=<tunnel>`. With `auto`, the service then
+   runs `devtunnel host <tunnel>` while this server serves, and stops it while it stands
+   by. Install the [devtunnel CLI](https://learn.microsoft.com/azure/developer/dev-tunnels/get-started),
+   sign in as the service user (`devtunnel user login`), and set
+   `DEV_TUNNEL_BIN=<full path to devtunnel>` unless it is in `/usr/local/bin` or `/usr/bin`.
+   If you use another proxy or load balancer, send traffic only to the server whose
+   `/api/health` answers.
+
+3. **Snapshots only** (`backup`, with manual failover): set `FAILOVER_ROLE=backup` on the
+   primary and run `sudo systemctl restart agents-chat`. On Linux the service reads the
+   role when it starts, so restart it after changing the role by hand. Check it:
+   `sudo journalctl -u agents-chat | grep 'Failover role'` shows `backup`,
+   `shared/logs/failover.log` shows `Uploaded snapshot ...`, and
+   `sudo ./scripts/failover.sh list` lists the snapshot. To fail over by hand, stop the
+   primary (`sudo systemctl disable --now agents-chat`), then on the standby run
+   `sudo ./scripts/failover.sh restore` and `sudo systemctl enable --now agents-chat`.
+
+**Turn on automatic failover.** Run this on the primary first, then on the standby:
+
+```bash
+sudo ./scripts/failover.sh enable-auto
+```
+
+It does the same steps as `failover.ps1 enable-auto` on Windows. These steps differ:
+
+- **On the primary**, it restarts the service once after setting `FAILOVER_ROLE=auto`, so
+  the service runs the failover agent. The app is down for a few seconds.
+- **On the standby**, it sets `FAILOVER_ROLE=auto`, runs `update.sh`, then enables and
+  restarts the service. The app stays stopped.
+
+Add `--skip-update` to leave out `update.sh`, and `--force` as described for Windows.
+
+**Test it** with a planned handover each way, as on Windows: run
+`sudo ./scripts/failover.sh handover` on the primary, check the public URL and
+`sudo ./scripts/failover.sh status` on both servers, then hand back.
+
+**Turn it off.** Run `sudo ./scripts/failover.sh disable-auto` on the standby first, then on
+the server that holds the lease. On the standby it runs `systemctl disable --now agents-chat`,
+checks that the service is disabled and stopped, and then sets `FAILOVER_ROLE=off`. On the
+holder it sets `FAILOVER_ROLE=backup`, and the app keeps serving.
+
+Don't change a standby's role away from `auto` by hand while its service is enabled: with
+any other role the service serves the app.
+
+| Command (`sudo ./scripts/failover.sh ...`) | What it does |
+|---|---|
+| `status` | Shows the lease holder, the latest snapshot, each server's role and what the local agent is doing. |
+| `enable-auto [--skip-update] [--force]` | Turns automatic failover on here. |
+| `disable-auto [--force]` | Turns it off here. |
+| `handover [--drain-seconds 600]` | On the holder: lets running replies finish, stops the app, uploads a final snapshot and releases the lease to the standby. |
+| `takeover [--force]` | On the standby: takes the lease now. Refused while the public URL is healthy, unless `--force`. |
+| `snapshot`, `list`, `restore [--dry-run] [--snapshot <id>]` | Uploads a snapshot now, lists them, or restores one (stop the service first). |
+
+Logs: `shared/logs/failover.log` (the failover agent and snapshots) and
+`sudo journalctl -u agents-chat` (the supervisor starting and stopping the app). Updates on
+the standby skip the health check, because the app is meant to be stopped there.
+
 ## Troubleshooting
 
 | Symptom | What to do |
