@@ -36,7 +36,10 @@ if [[ -z $root ]]; then
 fi
 
 node=$(find_node "$root") || exit 2
+# Prefer the deployed release's cli.mjs: its node_modules (better-sqlite3, for snapshot and restore) match the
+# release's Node.js, which find_node returns. A checkout may have no node_modules, or ones built for another Node.js.
 cli="$here/failover/cli.mjs"
+if [[ -n $root && -f $root/current/scripts/failover/cli.mjs ]]; then cli="$root/current/scripts/failover/cli.mjs"; fi
 check_readable "$cli" || exit 2
 if [[ -n $root ]]; then ensure_failover_dir "$root"; fi
 as_service_user "$node" "$cli" "$@" "${extra[@]}"
