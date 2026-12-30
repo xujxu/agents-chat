@@ -81,9 +81,16 @@ export function bulletAutoFormat(value: string, caret: number): ComposerEdit | n
   return null;
 }
 
+/** The column where a list item's text starts: after its indent, its marker and one space. */
+function contentColumn(line: string) {
+  return /^[ \t]*(?:•|[-*]|\d{1,9}[.)])[ \t]?/.exec(line)![0].length;
+}
+
 /**
  * Keeps numbered items in order: in the paragraph around the caret (lines between blank lines), each numbered
- * item that follows another at the same indent gets the next number. Returns null if nothing changes.
+ * item that follows another at the same indent gets the next number. A line that is not indented under an
+ * item ends that item's list. When a number gains or loses a digit, the lines under its item move with it.
+ * Returns null if nothing changes.
  */
 export function renumberLists(value: string, caret: number): { value: string; caret: number } | null {
   if (!/\d[.)]/.test(value)) return null;
@@ -96,37 +103,54 @@ export function renumberLists(value: string, caret: number): { value: string; ca
   let last = row;
   while (last < lines.length - 1 && lines[last + 1].trim() && !code[last + 1]) last++;
 
-  let offset = 0;
-  for (let i = 0; i < first; i++) offset += lines[i].length + 1;
-  const levels = new Map<number, { delimiter: string | null; number: number }>();
-  let nextCaret = caret;
+  let caretColumn = caret - (lineStartAt(value, caret));
+  const levels = new Map<number, { delimiter: string | null; number: number; content: number }>();
+  // Items whose number changed width: the lines indented under them move by `delta`.
+  const shifts: { content: number; delta: number }[] = [];
   let changed = false;
   for (let i = first; i <= last; i++) {
     const line = lines[i];
-    const lineStart = offset;
-    offset += line.length + 1;
+    const lead = /^[ \t]*/.exec(line)![0].length;
+    while (shifts.length && shifts[shifts.length - 1].content > lead) shifts.pop();
+    const delta = shifts.reduce((sum, shift) => sum + shift.delta, 0);
     const numbered = NUMBERED_ITEM.exec(line);
     const item = numbered ?? BULLET_ITEM.exec(line);
-    if (!item) continue;
-    const indent = item[1].length;
-    for (const level of levels.keys()) if (level > indent) levels.delete(level);
-    if (!numbered) { levels.set(indent, { delimiter: null, number: 0 }); continue; }
-    const [, , digits, delimiter] = numbered;
-    const previous = levels.get(indent);
-    const number = previous && previous.delimiter === delimiter ? previous.number + 1 : Number(digits);
-    levels.set(indent, { delimiter, number });
-    if (number === Number(digits)) continue;
-    const text = String(number);
-    lines[i] = line.slice(0, indent) + text + line.slice(indent + digits.length);
-    const from = lineStart + indent;
-    const to = from + digits.length;
-    if (caret >= to) nextCaret += text.length - digits.length;
-    else if (caret > from) nextCaret += from + text.length - caret;
-    changed = true;
-  }
-  return changed ? { value: lines.join('\n'), caret: nextCaret } : null;
-}
+    for (const [level, state] of levels) if (item ? level > lead : state.content > lead) levels.delete(level);
 
+    let next = line;
+    let column = i === row ? caretColumn : 0;
+    if (item) {
+      const content = contentColumn(line);
+      if (!numbered) levels.set(lead, { delimiter: null, number: 0, content });
+      else {
+        const [, , digits, delimiter] = numbered;
+        const previous = levels.get(lead);
+        const number = previous && previous.delimiter === delimiter ? previous.number + 1 : Number(digits);
+        levels.set(lead, { delimiter, number, content });
+        if (number !== Number(digits)) {
+          const text = String(number);
+          next = line.slice(0, lead) + text + line.slice(lead + digits.length);
+          const to = lead + digits.length;
+          if (column >= to) column += text.length - digits.length;
+          else if (column > lead) column = lead + text.length;
+          if (text.length !== digits.length) shifts.push({ content, delta: text.length - digits.length });
+        }
+      }
+    }
+    if (delta > 0) { next = ' '.repeat(delta) + next; column += delta; }
+    else if (delta < 0) {
+      const remove = Math.min(-delta, lead);
+      next = next.slice(remove);
+      column = Math.max(0, column - remove);
+    }
+    if (i === row) caretColumn = column;
+    if (next !== line) { lines[i] = next; changed = true; }
+  }
+  if (!changed) return null;
+  let nextCaret = caretColumn;
+  for (let i = 0; i < row; i++) nextCaret += lines[i].length + 1;
+  return { value: lines.join('\n'), caret: nextCaret };
+}
 /** Applies `edit` to `value`, then renumbers the list around the caret: one edit, so one undo step. */
 export function withRenumbering(value: string, edit: ComposerEdit): ComposerEdit {
   const next = value.slice(0, edit.start) + edit.text + value.slice(edit.end);
@@ -185,15 +209,23 @@ export function toMarkdownLists(text: string): string {
   while (lines.length > 0 && !code[lines.length - 1] && (!lines[lines.length - 1].trim() || EMPTY_ITEM.test(lines[lines.length - 1]))) lines.pop();
   // The indent is removed only from a list whose first item has the composer's indent, and by the same amount
   // from every line of that list (nested items, continuation lines and code blocks), so nesting is kept.
+  // A list starts again (and is checked for the indent again) at an item that is not indented under the list's
+  // first item, or at an item with exactly the composer's indent after a blank line in a list typed without it.
   let inList = false;
   let strip = 0;
+  let top = 0;
+  let afterBlank = false;
   return lines.map((line, index) => {
     const item = !code[index] && isListLine(line);
-    if (item && !inList) strip = line.startsWith(COMPOSER_LIST_INDENT) ? COMPOSER_LIST_INDENT.length : 0;
     const lead = /^[ \t]*/.exec(line)![0].length;
+    if (item && (!inList || lead < top || (afterBlank && !strip && lead === COMPOSER_LIST_INDENT.length))) {
+      strip = line.startsWith(COMPOSER_LIST_INDENT) ? COMPOSER_LIST_INDENT.length : 0;
+      top = contentColumn(line);
+    }
     // A blank line keeps an item open: an indented line after it is still part of the item.
     if (item) inList = true;
     else if (line.trim() && lead === 0) inList = false;
+    afterBlank = !code[index] && !line.trim();
     if (inList && strip && lead >= strip) line = line.slice(strip);
     return code[index] ? line : line.replace(/^([ \t]*)•[ \t]?/, '$1- ');
   }).join('\n');

@@ -209,3 +209,28 @@ test('typing renumbers the list, but not while an IME is composing or during und
     delete globalThis.document;
   }
 });
+
+test('renumbering stays inside a list: a line that is not part of an item ends the list', () => {
+  assert.equal(renumberLists('2024. Revenue\nSummary\n2026. Forecast', 5), null);
+  assert.equal(renumberLists('    1. a\nmore\n    5. b', 3), null, 'an unindented line (Shift+Enter) ends the list');
+  assert.equal(renumberLists('    1. a\n       more\n    5. b', 3)?.value, '    1. a\n       more\n    2. b', 'a line indented under the item keeps the list going');
+  assert.equal(renumberLists('    1. a\n      • sub\n    5. b', 3)?.value, '    1. a\n      • sub\n    2. b');
+});
+
+test('when a number gains or loses a digit, the lines under its item move with it', () => {
+  const at = (value, caret) => {
+    const result = renumberLists(value, caret);
+    return result && result.value.slice(0, result.caret) + '|' + result.value.slice(result.caret);
+  };
+  assert.equal(at('    9. a\n    9. b\n       more\n       • sub\n         deeper\n    11. c', 3),
+    '   | 9. a\n    10. b\n        more\n        • sub\n          deeper\n    11. c');
+  assert.equal(at('    9. a\n    100. b\n         • sub', 35), '    9. a\n    10. b\n        • sub|', 'shrinking moves them back, and the caret with them');
+  assert.equal(enter('    8. a\n    9. b\n       • sub', 8), '    8. a\n    9. |\n    10. b\n        • sub');
+});
+
+test('each list is checked for the composer indent on its own when sent', () => {
+  const send = (text) => toMarkdownLists(text).trim();
+  assert.equal(send('- first\n\n    1. second'), '- first\n\n1. second', 'a composer list after a pasted list');
+  assert.equal(send('    • first\n\n1. second\n    • nested'), '- first\n\n1. second\n    - nested', 'a pasted list after a composer list');
+  assert.equal(send('- a\n    - b\n- c'), '- a\n    - b\n- c', 'nesting typed without a blank line is kept');
+});
