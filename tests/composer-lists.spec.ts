@@ -172,3 +172,50 @@ test('composer lists: a list copied from a sent message pastes back as a list', 
   await expect(box).toHaveValue('Plan:\n\n    • first\n    • second\n\n    1. step\n    2. next');
   expect(typed).toBe('Plan:\n    • first\n    • second\n\n    1. step\n    2. next');
 });
+
+test('composer lists: deleting a numbered item renumbers the rest, and restoring a space never moves the caret', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('    1. one\n    2. two\n    3. three\n    4. four');
+  // Select the whole "2. two" line and delete it.
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(10, 21));
+  await box.press('Backspace');
+  await expect(box).toHaveValue('    1. one\n    2. three\n    3. four');
+
+  // A list without the composer indent (an older draft or pasted text): putting back the space after "2."
+  // must not indent the line or move the caret.
+  await box.fill('1. a\n2.');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length));
+  await box.press('Enter');
+  await box.pressSequentially('b');
+  await expect(box).toHaveValue('1. a\n2. b');
+  expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
+});
+
+test('composer lists: a pasted list starts on its own line and continues the numbering of the list it joins', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  const paste = (html: string) => box.evaluate((el: HTMLTextAreaElement, copied: string) => {
+    const data = new DataTransfer();
+    data.setData('text/html', copied);
+    data.setData('text/plain', copied.replace(/<[^>]+>/g, ' '));
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, html);
+
+  await box.fill('See:');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(4, 4));
+  await paste('<ul><li>x</li><li>y</li></ul>');
+  await expect(box).toHaveValue('See:\n    • x\n    • y');
+
+  await box.fill('    1. a\n    2. b');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(8, 8));
+  await paste('<ol><li>x</li><li>y</li></ol>');
+  await expect(box).toHaveValue('    1. a\n    2. x\n    3. y\n    4. b');
+
+  await box.fill('plain');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(5, 5));
+  await paste('<p>no <b>list</b> here</p>');
+  await expect(box).toHaveValue('plain', { timeout: 1000 });
+});

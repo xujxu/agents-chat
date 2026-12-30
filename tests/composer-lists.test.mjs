@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, handleComposerListEnter, listEnter, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, handleComposerListEnter, handleComposerListInput, listEnter, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -181,4 +181,31 @@ test('only HTML with list items is rebuilt from the HTML', () => {
   assert.equal(htmlHasList('<ul><li>one</li></ul>'), true);
   assert.equal(htmlHasList('<LI class="x">one</LI>'), true);
   assert.equal(htmlHasList('<p>plain</p><link rel="x">'), false);
+});
+
+test('typing renumbers the list, but not while an IME is composing or during undo', () => {
+  const textarea = (value, caret) => {
+    const el = { value, selectionStart: caret, selectionEnd: caret, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } };
+    globalThis.document = {
+      execCommand(command, _ui, text = '') {
+        el.value = el.value.slice(0, el.selectionStart) + (command === 'delete' ? '' : text) + el.value.slice(el.selectionEnd);
+        return true;
+      },
+    };
+    return el;
+  };
+  try {
+    const outOfOrder = '    1. a\n    3. c';
+    for (const event of [{ inputType: 'insertCompositionText', data: 'a', isComposing: true }, { inputType: 'historyUndo' }, { inputType: 'historyRedo' }]) {
+      const el = textarea(outOfOrder, 8);
+      handleComposerListInput(el, event);
+      assert.equal(el.value, outOfOrder, event.inputType);
+    }
+    const el = textarea(outOfOrder, 8);
+    handleComposerListInput(el, { inputType: 'deleteContentBackward' });
+    assert.equal(el.value, '    1. a\n    2. c');
+    assert.equal(el.selectionStart, 8, 'the caret stays put');
+  } finally {
+    delete globalThis.document;
+  }
 });
