@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, handleComposerListEnter, listEnter, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, handleComposerListEnter, listEnter, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
   const edit = listEnter(value, selStart, selEnd);
@@ -14,14 +15,21 @@ function typedSpace(value) {
   return edit ? value.slice(0, edit.start) + edit.text + value.slice(edit.end) : null;
 }
 
-test('"- " or "* " typed at the start of a line becomes a bullet', () => {
-  assert.equal(typedSpace('- '), '• ');
-  assert.equal(typedSpace('* '), '• ');
-  assert.equal(typedSpace('intro\n  - '), 'intro\n  • ');
+test('"- " or "* " typed at the start of a line becomes an indented bullet', () => {
+  assert.equal(typedSpace('- '), '    • ');
+  assert.equal(typedSpace('* '), '    • ');
+  assert.equal(typedSpace('intro\n  - '), 'intro\n  • ', 'an indent typed by hand is kept');
   assert.equal(typedSpace('a - '), null);
   assert.equal(typedSpace('-- '), null);
-  assert.equal(typedSpace('1. '), null, 'numbered items already look like a list');
   assert.equal(typedSpace('```\n- '), null, 'not inside a code block');
+});
+
+test('"1. " typed at the start of a line is indented like a bullet', () => {
+  assert.equal(typedSpace('1. '), '    1. ');
+  assert.equal(typedSpace('intro\n3) '), 'intro\n    3) ');
+  assert.equal(typedSpace('    1. '), null, 'already indented');
+  assert.equal(typedSpace('2024 '), null);
+  assert.equal(typedSpace('```\n1. '), null, 'not inside a code block');
 });
 
 test('Enter on a list item starts the next one', () => {
@@ -99,4 +107,78 @@ test('an unfinished last item is dropped when the message is sent', () => {
   assert.equal(send('• '), '', 'an empty list is an empty message');
   assert.equal(send('first\n-'), 'first\n-', 'a lone "-" typed without a space is left alone');
   assert.equal(send('```\n- '), '```\n-', 'code blocks are left alone');
+});
+
+test('Enter between numbered items renumbers the items after it', () => {
+  assert.equal(enter('    1. one\n    2. two\n    3. three', 10), '    1. one\n    2. |\n    3. two\n    4. three');
+  assert.equal(enter('    1. one\n    2. two\n\n    1. other', 10), '    1. one\n    2. |\n    3. two\n\n    1. other', 'a list after a blank line keeps its numbers');
+  assert.equal(enter('    8. a\n    9. b', 8), '    8. a\n    9. |\n    10. b');
+  assert.equal(enter('    1. a\n      • sub\n    2. b', 8), '    1. a\n    2. |\n      • sub\n    3. b', 'nested items are skipped');
+});
+
+test('numbered items are renumbered after a line is removed, keeping the caret in place', () => {
+  const at = (value, caret) => {
+    const result = renumberLists(value, caret);
+    return result && result.value.slice(0, result.caret) + '|' + result.value.slice(result.caret);
+  };
+  assert.equal(at('    1. a\n    3. c\n    4. d', 8), '    1. a|\n    2. c\n    3. d');
+  assert.equal(at('    1. a\n    3. c', 16), '    1. a\n    2. |c', 'caret after a changed number');
+  assert.equal(at('    1. a\n    13. c', 14), '    1. a\n    2|. c', 'caret inside a changed number');
+  assert.equal(at('    1. a\n    2. b', 3), null, 'already in order');
+  assert.equal(at('    1. a\n    1) b', 3), null, 'a different delimiter starts a new list');
+  assert.equal(at('```\n1. a\n3. b\n```', 6), null, 'not inside a code block');
+  assert.equal(at('    1. a\n\n    3. c', 13), null, 'a blank line separates lists');
+});
+
+test('Enter on an item whose space was deleted keeps the empty item; Enter again ends the list', () => {
+  assert.equal(enter('    • one\n    •'), '    • one\n    • |');
+  assert.equal(enter('    • one\n    • |'.replace('|', '')), '    • one\n\n|');
+  assert.equal(enter('    1. one\n    2.'), '    1. one\n    2. |');
+  assert.equal(enter('•'), '• |');
+  assert.equal(enter('1. one\n2.'), '1. one\n2. |', 'a number after a list item');
+  assert.equal(enter('Pick one\n2.'), null, 'a plain "2." line is not a list');
+  assert.equal(enter('    •two'), '    •two\n    • |', 'a bullet with text right after it is still an item');
+});
+
+test('sending removes the list indent and turns bullets into Markdown', () => {
+  const send = (text) => toMarkdownLists(text).trim();
+  assert.equal(send('Plan:\n    • one\n      • nested\n    • two'), 'Plan:\n- one\n  - nested\n- two');
+  assert.equal(send('    1. one\n    2. two\n\nThanks'), '1. one\n2. two\n\nThanks');
+  assert.equal(send('    • one\n\n      second paragraph\nafter'), '- one\n\n  second paragraph\nafter');
+  assert.equal(send('    •two'), '- two');
+  assert.equal(send('    1. one\n    2.'), '1. one', 'an unfinished numbered item is dropped');
+  assert.equal(send('```\n    • code\n```'), '```\n    • code\n```');
+  assert.equal(send('- a\n    - b\n- c'), '- a\n    - b\n- c', 'Markdown typed without the composer indent keeps its nesting');
+  assert.equal(send('1. a\n    1. b\n2. c'), '1. a\n    1. b\n2. c');
+  assert.equal(send('    • a\n      ```\n      x\n      ```\n    • b'), '- a\n  ```\n  x\n  ```\n- b', 'a code block inside an item moves with it');
+  assert.equal(send('    • a\n```\nx\n```'), '- a\n```\nx\n```', 'a code block after the list is left alone');
+});
+
+const el = (name, children = [], attrs = {}) => ({
+  nodeType: 1, nodeName: name, childNodes: children.map((c) => (typeof c === 'string' ? { nodeType: 3, nodeName: '#text', textContent: c, childNodes: [] } : c)),
+  get textContent() { return this.childNodes.map((c) => c.textContent).join(''); },
+  getAttribute: (key) => attrs[key] ?? null,
+});
+
+test('a pasted list keeps its bullets and numbers', () => {
+  const html = el('BODY', [
+    el('P', ['Plan:']), '\n',
+    el('UL', ['\n', el('LI', ['first ', el('CODE', ['npm test'])]), '\n', el('LI', ['second', el('OL', [el('LI', ['a']), el('LI', ['b'])])])]),
+    el('OL', [el('LI', [el('P', ['step'])]), el('LI', [el('P', ['next'])])], { start: '3' }),
+    el('P', ['Thanks']),
+  ]);
+  const text = htmlToComposerText(html);
+  assert.equal(text, 'Plan:\n\n    • first `npm test`\n    • second\n      1. a\n      2. b\n\n    3. step\n    4. next\n\nThanks');
+  assert.equal(toMarkdownLists(text), 'Plan:\n\n- first `npm test`\n- second\n  1. a\n  2. b\n\n3. step\n4. next\n\nThanks');
+});
+
+test('a pasted code block is fenced outside lists, and buttons are left out', () => {
+  const html = el('BODY', [el('UL', [el('LI', ['one'])]), el('PRE', [el('CODE', ['let a = 1;\n  a++;\n'])]), el('BUTTON', ['Copy'])]);
+  assert.equal(htmlToComposerText(html), '    • one\n\n```\nlet a = 1;\n  a++;\n```');
+});
+
+test('only HTML with list items is rebuilt from the HTML', () => {
+  assert.equal(htmlHasList('<ul><li>one</li></ul>'), true);
+  assert.equal(htmlHasList('<LI class="x">one</LI>'), true);
+  assert.equal(htmlHasList('<p>plain</p><link rel="x">'), false);
 });

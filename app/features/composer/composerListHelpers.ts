@@ -1,13 +1,21 @@
-// Teams-style lists in the plain-text composer. Typing "- " or "* " at the start of a line shows a
-// "•" bullet; Enter on a list line starts the next item, and Enter on an empty item ends the list.
+// Teams-style lists in the plain-text composer. Typing "- ", "* " or "1. " at the start of a line starts an
+// indented list item ("- " shows a "•" bullet); Enter on a list line starts the next item, and Enter on an
+// empty item ends the list. Numbered items stay in order as lines are added or removed.
 // The text stays Markdown: toMarkdownLists turns the bullets back into "- " when the message is sent.
 
 export type ComposerEdit = { start: number; end: number; text: string; caret: number };
 
 export const COMPOSER_BULLET = '•';
+/** Shown before a top-level list item so the list stands out from the text; removed when the message is sent. */
+export const COMPOSER_LIST_INDENT = '    ';
 
-const LIST_ITEM = /^([ \t]*)(•|[-*]|(\d{1,9})([.)]))[ \t]/;
-const EMPTY_ITEM = /^[ \t]*(?:•[ \t]*|(?:[-*]|\d{1,9}[.)])[ \t]+)$/;
+// A list item: "•" (its space may have been deleted), "-", "*", or "1." / "1)", then a space.
+const LIST_ITEM = /^([ \t]*)(?:•[ \t]?|[-*][ \t]|(\d{1,9})([.)])[ \t])/;
+// A marker whose space was deleted, with nothing after it.
+const BARE_ITEM = /^([ \t]*)(?:•|\d{1,9}[.)])$/;
+const EMPTY_ITEM = /^[ \t]*(?:•[ \t]*|(?:[-*]|\d{1,9}[.)])[ \t]+|[ \t]+\d{1,9}[.)])$/;
+const NUMBERED_ITEM = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/;
+const BULLET_ITEM = /^([ \t]*)(?:•|[-*][ \t])/;
 const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 
 type Fence = { char: string; length: number } | null;
@@ -43,19 +51,91 @@ function lineEndAt(value: string, index: number) {
 }
 
 /** True if `index` is inside a ``` or ~~~ code block, where lists are left alone. */
-function inCodeBlock(value: string, index: number) {
+export function inCodeBlock(value: string, index: number) {
   let open: Fence = null;
   for (const line of value.slice(0, lineStartAt(value, index)).split('\n')) open = nextFence(open, line);
   return open !== null;
 }
 
-/** After a typed space: turns a "- " or "* " at the start of the caret's line into a bullet. */
+/** The single edit that turns `before` into `after`, leaving the caret at `caret`. */
+function diffEdit(before: string, after: string, caret: number): ComposerEdit {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let tail = 0;
+  while (tail < before.length - start && tail < after.length - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+  return { start, end: before.length - tail, text: after.slice(start, after.length - tail), caret };
+}
+
+/** After a typed space: turns "- " or "* " at the start of a line into a bullet, and indents a new top-level "- " or "1. " item. */
 export function bulletAutoFormat(value: string, caret: number): ComposerEdit | null {
   const start = lineStartAt(value, caret);
-  const match = /^([ \t]*)[-*] $/.exec(value.slice(start, caret));
-  if (!match || inCodeBlock(value, caret)) return null;
-  const at = start + match[1].length;
-  return { start: at, end: at + 1, text: COMPOSER_BULLET, caret };
+  const typed = value.slice(start, caret);
+  if (inCodeBlock(value, caret)) return null;
+  const bullet = /^([ \t]*)[-*] $/.exec(typed);
+  if (bullet) {
+    const indent = bullet[1] ? '' : COMPOSER_LIST_INDENT;
+    const at = start + bullet[1].length;
+    return { start: at, end: at + 1, text: indent + COMPOSER_BULLET, caret: caret + indent.length };
+  }
+  if (/^\d{1,9}[.)] $/.test(typed)) return { start, end: start, text: COMPOSER_LIST_INDENT, caret: caret + COMPOSER_LIST_INDENT.length };
+  return null;
+}
+
+/**
+ * Keeps numbered items in order: in the paragraph around the caret (lines between blank lines), each numbered
+ * item that follows another at the same indent gets the next number. Returns null if nothing changes.
+ */
+export function renumberLists(value: string, caret: number): { value: string; caret: number } | null {
+  if (!/\d[.)]/.test(value)) return null;
+  const lines = value.split('\n');
+  const code = codeLines(lines);
+  const row = value.slice(0, caret).split('\n').length - 1;
+  if (code[row] || !lines[row].trim()) return null;
+  let first = row;
+  while (first > 0 && lines[first - 1].trim() && !code[first - 1]) first--;
+  let last = row;
+  while (last < lines.length - 1 && lines[last + 1].trim() && !code[last + 1]) last++;
+
+  let offset = 0;
+  for (let i = 0; i < first; i++) offset += lines[i].length + 1;
+  const levels = new Map<number, { delimiter: string | null; number: number }>();
+  let nextCaret = caret;
+  let changed = false;
+  for (let i = first; i <= last; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    offset += line.length + 1;
+    const numbered = NUMBERED_ITEM.exec(line);
+    const item = numbered ?? BULLET_ITEM.exec(line);
+    if (!item) continue;
+    const indent = item[1].length;
+    for (const level of levels.keys()) if (level > indent) levels.delete(level);
+    if (!numbered) { levels.set(indent, { delimiter: null, number: 0 }); continue; }
+    const [, , digits, delimiter] = numbered;
+    const previous = levels.get(indent);
+    const number = previous && previous.delimiter === delimiter ? previous.number + 1 : Number(digits);
+    levels.set(indent, { delimiter, number });
+    if (number === Number(digits)) continue;
+    const text = String(number);
+    lines[i] = line.slice(0, indent) + text + line.slice(indent + digits.length);
+    const from = lineStart + indent;
+    const to = from + digits.length;
+    if (caret >= to) nextCaret += text.length - digits.length;
+    else if (caret > from) nextCaret += from + text.length - caret;
+    changed = true;
+  }
+  return changed ? { value: lines.join('\n'), caret: nextCaret } : null;
+}
+
+/** Applies `edit` to `value`, then renumbers the list around the caret: one edit, so one undo step. */
+export function withRenumbering(value: string, edit: ComposerEdit): ComposerEdit {
+  const next = value.slice(0, edit.start) + edit.text + value.slice(edit.end);
+  const renumbered = renumberLists(next, edit.caret);
+  return renumbered ? diffEdit(value, renumbered.value, renumbered.caret) : edit;
+}
+
+function isListLine(line: string) {
+  return LIST_ITEM.test(line);
 }
 
 /** Enter on a list line: the edit that starts the next item or ends the list, or null for a normal Enter. */
@@ -63,9 +143,21 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
   if (value.slice(selStart, selEnd).includes('\n')) return null;
   const start = lineStartAt(value, selStart);
   const end = lineEndAt(value, selEnd);
-  const match = LIST_ITEM.exec(value.slice(start, end));
-  if (!match || inCodeBlock(value, selStart)) return null;
-  const [prefix, indent, marker, number, delimiter] = match;
+  const line = value.slice(start, end);
+  if (inCodeBlock(value, selStart)) return null;
+
+  // The space after the marker was deleted: put it back and stay on this empty item. Enter again ends the list.
+  const bare = BARE_ITEM.exec(line);
+  if (bare && selStart === end && selEnd === end) {
+    const previousLine = start > 0 ? value.slice(lineStartAt(value, start - 1), start - 1) : '';
+    if (line.trimStart().startsWith(COMPOSER_BULLET) || bare[1] || isListLine(previousLine)) {
+      return withRenumbering(value, { start: end, end, text: ' ', caret: end + 1 });
+    }
+  }
+
+  const match = LIST_ITEM.exec(line);
+  if (!match) return null;
+  const [prefix, indent, number, delimiter] = match;
   const contentStart = start + prefix.length;
   if (selStart === start && selEnd === start) return { start, end: start, text: '\n', caret: start + 1 };
   const from = Math.max(selStart, contentStart);
@@ -75,32 +167,54 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
     // Leave a blank line after the list so the next paragraph isn't joined to the last item.
     const previousLine = start > 0 ? value.slice(lineStartAt(value, start - 1), start - 1) : '';
     const text = previousLine.trim() ? '\n' : '';
-    return { start, end, text, caret: start + text.length };
+    return withRenumbering(value, { start, end, text, caret: start + text.length });
   }
-  const next = number ? `${Number(number) + 1}${delimiter}` : marker;
+  const next = number ? `${Number(number) + 1}${delimiter}` : prefix.trimStart()[0];
   const text = `\n${indent}${next} `;
-  return { start: from, end: to, text, caret: from + text.length };
+  return withRenumbering(value, { start: from, end: to, text, caret: from + text.length });
 }
 
 /**
- * Turns composer bullets back into Markdown list items, outside code blocks. An unfinished last item
- * (the "• " or "2. " that Enter leaves behind) is dropped. Call it before trimming, while the space after the marker is still there.
+ * Turns the composer's lists back into Markdown, outside code blocks: bullets become "- " and the list indent
+ * the composer adds is removed. An unfinished last item (the "• " or "2. " that Enter leaves behind) is dropped.
+ * Call it before trimming, while the space after the marker is still there.
  */
 export function toMarkdownLists(text: string): string {
   const lines = text.split('\n');
   const code = codeLines(lines);
   while (lines.length > 0 && !code[lines.length - 1] && (!lines[lines.length - 1].trim() || EMPTY_ITEM.test(lines[lines.length - 1]))) lines.pop();
-  return lines.map((line, index) => (code[index] ? line : line.replace(/^([ \t]*)•[ \t]/, '$1- '))).join('\n');
+  // The indent is removed only from a list whose first item has the composer's indent, and by the same amount
+  // from every line of that list (nested items, continuation lines and code blocks), so nesting is kept.
+  let inList = false;
+  let strip = 0;
+  return lines.map((line, index) => {
+    const item = !code[index] && isListLine(line);
+    if (item && !inList) strip = line.startsWith(COMPOSER_LIST_INDENT) ? COMPOSER_LIST_INDENT.length : 0;
+    const lead = /^[ \t]*/.exec(line)![0].length;
+    // A blank line keeps an item open: an indented line after it is still part of the item.
+    if (item) inList = true;
+    else if (line.trim() && lead === 0) inList = false;
+    if (inList && strip && lead >= strip) line = line.slice(strip);
+    return code[index] ? line : line.replace(/^([ \t]*)•[ \t]?/, '$1- ');
+  }).join('\n');
 }
+
+// True while applyComposerEdit changes the text, so the input event it causes doesn't format the text again.
+let applyingEdit = false;
 
 /** Applies an edit so that it can be undone with Ctrl+Z and reaches the composer's input handler. */
 export function applyComposerEdit(el: HTMLTextAreaElement, edit: ComposerEdit) {
   if (edit.start !== edit.end || edit.text) {
     el.setSelectionRange(edit.start, edit.end);
-    const done = edit.text ? document.execCommand('insertText', false, edit.text) : document.execCommand('delete');
-    if (!done) {
-      el.setRangeText(edit.text, edit.start, edit.end, 'end');
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+    applyingEdit = true;
+    try {
+      const done = edit.text ? document.execCommand('insertText', false, edit.text) : document.execCommand('delete');
+      if (!done) {
+        el.setRangeText(edit.text, edit.start, edit.end, 'end');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    } finally {
+      applyingEdit = false;
     }
   }
   el.setSelectionRange(edit.caret, edit.caret);
@@ -119,9 +233,15 @@ export function handleComposerListEnter(event: { key: string; shiftKey: boolean;
   return true;
 }
 
-/** Composer input: shows a bullet after "- " or "* " is typed at the start of a line. */
-export function handleComposerBulletInput(el: HTMLTextAreaElement, inputEvent: { inputType?: string; data?: string | null }) {
-  if (inputEvent.inputType !== 'insertText' || inputEvent.data !== ' ' || el.selectionStart !== el.selectionEnd) return;
-  const edit = bulletAutoFormat(el.value, el.selectionStart ?? 0);
-  if (edit) applyComposerEdit(el, edit);
+/** Composer input: formats a list item typed at the start of a line, and keeps numbered items in order. */
+export function handleComposerListInput(el: HTMLTextAreaElement, inputEvent: { inputType?: string; data?: string | null; isComposing?: boolean }) {
+  if (applyingEdit || el.selectionStart !== el.selectionEnd || inputEvent.isComposing) return;
+  if (inputEvent.inputType === 'historyUndo' || inputEvent.inputType === 'historyRedo') return;
+  const caret = el.selectionStart ?? 0;
+  if (inputEvent.inputType === 'insertText' && inputEvent.data === ' ') {
+    const edit = bulletAutoFormat(el.value, caret);
+    if (edit) { applyComposerEdit(el, withRenumbering(el.value, edit)); return; }
+  }
+  const renumbered = renumberLists(el.value, caret);
+  if (renumbered) applyComposerEdit(el, diffEdit(el.value, renumbered.value, renumbered.caret));
 }
