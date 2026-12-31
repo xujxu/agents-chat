@@ -325,3 +325,25 @@ test('wrapped lines line up with the text of the least-indented list item', () =
   assert.equal(listHangingPrefix('Note:\n    a. not a list'), '');
   assert.equal(listHangingPrefix('```\n- code\n```\ntext'), '');
 });
+
+test('wrapped-line indent: an unindented list and a bullet list use their own marker width', () => {
+  assert.equal(listHangingPrefix('1. one\n   a. sub'), '1. ');
+  assert.equal(listHangingPrefix('- a\n- b'), '- ');
+  assert.equal(listHangingPrefix('Plan:\n    •no space yet'), '    •');
+});
+
+test('letters under a bullet in a numbered item, and indented letters after the list ends, are told apart in long texts', () => {
+  assert.equal(
+    toMarkdownLists('1. top\n   • bullet\n      a. deep\n      b. deeper\n   a. back'),
+    '1. top\n   - bullet\n      1. deep\n      2. deeper\n   1. back',
+  );
+  assert.equal(
+    toMarkdownLists('    1. top\n       a. x\n       b. y\n\nNote:\n       a. text\n       b. text'),
+    '1. top\n   1. x\n   2. y\n\nNote:\n       a. text\n       b. text',
+  );
+  const notes = 'Note:\n' + '    a. text\n'.repeat(8000);
+  const started = performance.now();
+  assert.equal(toMarkdownLists(notes), notes.trimEnd());
+  assert.equal(listHangingPrefix(notes), '');
+  assert.ok(performance.now() - started < 1000, 'checking each line should not walk every line above it again');
+});

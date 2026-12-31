@@ -141,18 +141,29 @@ function leadOf(line: string) {
   return /^[ \t]*/.exec(line)![0].length;
 }
 
+const numberedListMemo = new WeakMap<string[], Map<number, boolean>>();
+
 /** True if the item on `row` is nested in a numbered item: only there is a letter or roman numeral a list marker. */
 function inNumberedList(lines: string[], row: number): boolean {
+  let memo = numberedListMemo.get(lines);
+  if (!memo) numberedListMemo.set(lines, memo = new Map());
+  const known = memo.get(row);
+  if (known !== undefined) return known;
+  let result = false;
   let lead = leadOf(lines[row]);
   for (let above = row - 1; above >= 0 && lines[above].trim() && lead > 0; above--) {
     const aboveLead = leadOf(lines[above]);
+    // From a line at the same indent the search goes on exactly as it does for that line, so reuse its answer.
+    const same = aboveLead === lead ? memo.get(above) : undefined;
+    if (same !== undefined) { result = same; break; }
     if (aboveLead >= lead) continue;
     const numbered = NUMBERED_ITEM.exec(lines[above]);
-    if (numbered) return /^\d/.test(numbered[2]) || inNumberedList(lines, above);
-    if (!BULLET_ITEM.test(lines[above])) return false; // text: the list ended above it
+    if (numbered) { result = /^\d/.test(numbered[2]) || inNumberedList(lines, above); break; }
+    if (!BULLET_ITEM.test(lines[above])) break; // text: the list ended above it
     lead = aboveLead;
   }
-  return false;
+  memo.set(row, result);
+  return result;
 }
 
 /** True if `line` (on `row`) starts with a letter or roman numeral marker that is only text there. */
@@ -252,7 +263,7 @@ export function listHangingPrefix(value: string): string {
   let prefix = '';
   let lead = Infinity;
   lines.forEach((line, row) => {
-    if (code[row] || !isListLine(line) || isTextLetter(lines, row) || leadOf(line) >= lead) return;
+    if (code[row] || !isListLine(line) || leadOf(line) >= lead || isTextLetter(lines, row)) return;
     lead = leadOf(line);
     prefix = line.slice(0, contentColumn(line));
   });

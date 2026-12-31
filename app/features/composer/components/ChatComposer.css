@@ -84,15 +84,24 @@
 .attachmentPreviewButton {
   display: inline-flex;
   align-items: center;
+  align-self: stretch;
   gap: 8px;
   min-width: 0;
-  padding: 0;
+  /* Fill the chip's padding so a tap anywhere left of the remove button opens the preview. */
+  margin: -4px 0 -4px -8px;
+  padding: 4px 0 4px 8px;
   border: 0;
   background: none;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: zoom-in;
+}
+
+.attachmentPreviewButton:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 7px 0 0 7px;
 }
 
 .attachmentPreviewButton:hover .attachmentName,
