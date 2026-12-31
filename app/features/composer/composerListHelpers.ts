@@ -241,6 +241,49 @@ function isListLine(line: string) {
   return LIST_ITEM.test(line);
 }
 
+/**
+ * The indent and marker ("    1. ") of the first least-indented list item, or "" if there is no list.
+ * A textarea can only give every wrapped line the same indent, so wrapped lines line up with this item's text.
+ */
+export function listHangingPrefix(value: string): string {
+  if (!/(?:^|\n)[ \t]*(?:•|[-*][ \t]|[a-z\d]{1,9}[.)][ \t])/.test(value)) return '';
+  const lines = value.split('\n');
+  const code = codeLines(lines);
+  let prefix = '';
+  let lead = Infinity;
+  lines.forEach((line, row) => {
+    if (code[row] || !isListLine(line) || isTextLetter(lines, row) || leadOf(line) >= lead) return;
+    lead = leadOf(line);
+    prefix = line.slice(0, contentColumn(line));
+  });
+  return prefix;
+}
+
+const hangingIndents = new WeakMap<HTMLTextAreaElement, { prefix: string; font: string; indent: string }>();
+let measureContext: CanvasRenderingContext2D | null = null;
+
+/** Indents the wrapped lines of the composer so a long list item's text stays to the right of its marker. */
+export function applyListHangingIndent(el: HTMLTextAreaElement) {
+  const prefix = listHangingPrefix(el.value);
+  const cached = hangingIndents.get(el);
+  if (!prefix) {
+    if (cached?.indent) el.style.textIndent = '';
+    hangingIndents.set(el, { prefix, font: '', indent: '' });
+    return;
+  }
+  const style = getComputedStyle(el);
+  const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  if (cached && cached.prefix === prefix && cached.font === font) return;
+  measureContext ??= document.createElement('canvas').getContext('2d');
+  if (!measureContext) return;
+  measureContext.font = font;
+  const tabWidth = measureContext.measureText(' ').width * (Number(style.tabSize) || 8);
+  const width = measureContext.measureText(prefix.replace(/\t/g, '')).width + (prefix.match(/\t/g)?.length ?? 0) * tabWidth;
+  const indent = `${Math.round(width * 100) / 100}px hanging each-line`;
+  el.style.textIndent = indent;
+  hangingIndents.set(el, { prefix, font, indent });
+}
+
 /** Enter on a list line: the edit that starts the next item or ends the list, or null for a normal Enter. */
 export function listEnter(value: string, selStart: number, selEnd: number): ComposerEdit | null {
   if (value.slice(selStart, selEnd).includes('\n')) return null;
