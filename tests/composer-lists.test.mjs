@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listIndent, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listHangingPrefix, listIndent, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -316,4 +316,12 @@ test('an indented letter outside a numbered list is text: not dropped on send, a
   assert.equal(enter('Note:\n    a.'), null);
   assert.equal(enter('Note:\n    a. first'), null);
   assert.equal(enter('    1. x\n       • y\n         a.'), '    1. x\n       • y\n         a. |', 'a letter under a bullet in a numbered list is an item');
+});
+
+test('wrapped lines line up with the text of the least-indented list item', () => {
+  assert.equal(listHangingPrefix('Plain text that has no list'), '');
+  assert.equal(listHangingPrefix('Feedback:\n    1. first\n       a. nested\n    2. second'), '    1. ');
+  assert.equal(listHangingPrefix('Plan:\n        • deep\n    • top'), '    • ');
+  assert.equal(listHangingPrefix('Note:\n    a. not a list'), '');
+  assert.equal(listHangingPrefix('```\n- code\n```\ntext'), '');
 });

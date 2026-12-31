@@ -26,7 +26,19 @@ export function AttachmentList({
           className={mode === 'composer' ? 'attachmentChip' : 'messageAttachment'}
           title={mode === 'composer' ? `${attachment.name} · ${getAttachmentTypeLabel(attachment)} · ${formatBytes(attachment.size)}` : undefined}
         >
-          {attachment.kind === 'image' && mode === 'message' ? (
+          {attachment.kind === 'image' && mode === 'composer' ? (
+            <button
+              type="button"
+              className="attachmentPreviewButton"
+              aria-label={`Preview ${attachment.name}`}
+              onClick={() => onPreview?.(attachment.dataUrl)}
+            >
+              <img src={attachment.dataUrl} alt="" className="attachmentThumb" />
+              <span className="attachmentMeta">
+                <span className="attachmentName">{attachment.name}</span>
+              </span>
+            </button>
+          ) : attachment.kind === 'image' && mode === 'message' ? (
             <span className="messageAttachmentImageWrap" tabIndex={0} aria-label={`Preview ${attachment.name}`}
               onClick={() => { onPreview?.(attachment.dataUrl); }}
               style={{ cursor: 'pointer' }}
@@ -51,10 +63,12 @@ export function AttachmentList({
               <span className="attachmentFileIconLabel">{getAttachmentIconLabel(attachment)}</span>
             </div>
           )}
-          <div className="attachmentMeta">
-            <span className="attachmentName" title={attachment.name}>{attachment.name}</span>
-            {mode === 'composer' ? null : <span className="attachmentDetails">{getAttachmentTypeLabel(attachment)} · {formatBytes(attachment.size)}</span>}
-          </div>
+          {attachment.kind === 'image' && mode === 'composer' ? null : (
+            <div className="attachmentMeta">
+              <span className="attachmentName" title={attachment.name}>{attachment.name}</span>
+              {mode === 'composer' ? null : <span className="attachmentDetails">{getAttachmentTypeLabel(attachment)} · {formatBytes(attachment.size)}</span>}
+            </div>
+          )}
           {mode === 'composer' ? (
             <button
               type="button"

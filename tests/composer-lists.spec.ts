@@ -280,3 +280,37 @@ test('composer lists: nested numbered items show letters, are sent as numbers, a
   }, html);
   await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
 });
+
+test('composer lists: wrapped lines of a long list item are indented to its text', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('1. ');
+  await box.evaluate((el: HTMLTextAreaElement) => {
+    el.setRangeText('when the flow starts from eventstream, this check should be applied, but not for the flow that starts from eventhouse or a mock source, which is a long item that wraps', el.selectionStart, el.selectionEnd, 'end');
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  });
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/^\d+(\.\d+)?px hanging each-line$/);
+  const indent = await box.evaluate((el: HTMLTextAreaElement) => parseFloat(el.style.textIndent));
+  expect(indent).toBeGreaterThan(15);
+  expect(await box.evaluate((el: HTMLTextAreaElement) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+
+  await box.fill('Just text');
+  await box.dispatchEvent('input');
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toBe('');
+});
+
+test('composer attachments: an attached image can be previewed before it is sent', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
+  await page.locator('input[type="file"]').setInputFiles({ name: 'diagram.png', mimeType: 'image/png', buffer: png });
+  const preview = page.getByRole('button', { name: 'Preview diagram.png' });
+  await expect(preview).toBeVisible();
+  await preview.click();
+  await expect(page.locator('.lightboxImg')).toHaveAttribute('src', /^data:image\/png/);
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('.lightboxImg')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Remove diagram.png' })).toBeVisible();
+});
