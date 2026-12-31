@@ -279,7 +279,7 @@ test('nested numbered lists count with letters, then roman numerals, and are sen
   const send = (text) => toMarkdownLists(text).trim();
   assert.equal(send('    1. a\n       a. x\n       b. y\n          i. deep\n          ii. more\n    2. b'), '1. a\n   1. x\n   2. y\n      1. deep\n      2. more\n2. b');
   assert.equal(send('    1. a\n       a. x\n       b. '), '1. a\n   1. x', 'an unfinished lettered item is dropped');
-  assert.equal(send('Note:\n    a. not a list'), 'Note:\na. not a list');
+  assert.equal(send('Note:\n    a. not a list'), 'Note:\n    a. not a list', 'a letter outside a numbered list is sent as typed');
 });
 
 test('a pasted nested numbered list keeps its letters and roman numerals', () => {
@@ -287,4 +287,33 @@ test('a pasted nested numbered list keeps its letters and roman numerals', () =>
   const text = htmlToComposerText(el('BODY', [html]));
   assert.equal(text, '    1. a\n       a. x\n       b. y\n          i. deep\n    2. b');
   assert.equal(toMarkdownLists(text), '1. a\n   1. x\n   2. y\n      1. deep\n2. b');
+});
+
+test('Tab and Shift+Tab move an item together with its nested items and continuation lines', () => {
+  const tab = (value, caret, outdent = false, end = caret) => {
+    const edit = listIndent(value, caret, end, outdent);
+    return edit && value.slice(0, edit.start) + edit.text + value.slice(edit.end);
+  };
+  const list = '    1. A\n    2. B\n       a. Child of B\n          more text\n    3. C';
+  const nested = '    1. A\n       a. B\n          i. Child of B\n             more text\n    2. C';
+  assert.equal(tab(list, 16), nested);
+  assert.equal(tab(nested, 16, true), list);
+  assert.equal(tab('    • A\n    • B\n      • child\n    • C', 12), '    • A\n      • B\n        • child\n    • C');
+  assert.equal(tab(list, 13, false, 30), nested, 'a selection with the item and its child moves them once');
+});
+
+test('sending keeps nesting when a letter becomes a wider number', () => {
+  const ten = '    1. A\n' + 'abcdefghi'.split('').map((l) => `       ${l}. x\n`).join('') + '       j. ten\n          • child\n             more\n       k. eleven\n    2. B';
+  const sent = toMarkdownLists(ten);
+  assert.match(sent, /\n {3}10\. ten\n {7}- child\n {10}more\n {3}11\. eleven\n2\. B$/);
+  assert.equal(toMarkdownLists('    1. A\n       a. x\n          iv. four\n              • child'), '1. A\n   1. x\n      4. four\n         - child', 'a narrower marker moves its lines back');
+});
+
+test('an indented letter outside a numbered list is text: not dropped on send, and Enter is a normal Enter', () => {
+  assert.equal(toMarkdownLists('Note:\n    a.').trim(), 'Note:\n    a.');
+  assert.equal(toMarkdownLists('Note:\n    a. ').trim(), 'Note:\n    a.');
+  assert.equal(toMarkdownLists('• x\n  b. ').trim(), '- x\n  b.', 'not under a bullet that is not in a numbered list');
+  assert.equal(enter('Note:\n    a.'), null);
+  assert.equal(enter('Note:\n    a. first'), null);
+  assert.equal(enter('    1. x\n       • y\n         a.'), '    1. x\n       • y\n         a. |', 'a letter under a bullet in a numbered list is an item');
 });

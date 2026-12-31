@@ -137,6 +137,30 @@ function numberedDepth(levels: Map<number, { delimiter: string | null }>, lead: 
   return depth;
 }
 
+function leadOf(line: string) {
+  return /^[ \t]*/.exec(line)![0].length;
+}
+
+/** True if the item on `row` is nested in a numbered item: only there is a letter or roman numeral a list marker. */
+function inNumberedList(lines: string[], row: number): boolean {
+  let lead = leadOf(lines[row]);
+  for (let above = row - 1; above >= 0 && lines[above].trim() && lead > 0; above--) {
+    const aboveLead = leadOf(lines[above]);
+    if (aboveLead >= lead) continue;
+    const numbered = NUMBERED_ITEM.exec(lines[above]);
+    if (numbered) return /^\d/.test(numbered[2]) || inNumberedList(lines, above);
+    if (!BULLET_ITEM.test(lines[above])) return false; // text: the list ended above it
+    lead = aboveLead;
+  }
+  return false;
+}
+
+/** True if `line` (on `row`) starts with a letter or roman numeral marker that is only text there. */
+function isTextLetter(lines: string[], row: number) {
+  const numbered = NUMBERED_ITEM.exec(lines[row]);
+  return !!numbered && !/^\d/.test(numbered[2]) && !inNumberedList(lines, row);
+}
+
 /**
  * Keeps numbered items in order: in the paragraph around the caret (lines between blank lines), each numbered
  * item that follows another at the same indent gets the next number. A line that is not indented under an
@@ -224,6 +248,7 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
   const end = lineEndAt(value, selEnd);
   const line = value.slice(start, end);
   if (inCodeBlock(value, selStart)) return null;
+  if (/^[ \t]+[a-z]/.test(line) && isTextLetter(value.split('\n'), value.slice(0, start).split('\n').length - 1)) return null;
 
   // The space after the marker was deleted: put it back and stay on this empty item. Enter again ends the list.
   const bare = BARE_ITEM.exec(line);
@@ -271,9 +296,10 @@ export function listIndent(value: string, selStart: number, selEnd: number, outd
   const code = codeLines(lines);
   const caretColumn = selStart - lineStartAt(value, selStart);
   const caretLine = lines[firstRow];
+  const carried = new Set<number>(); // lines already moved with an item above them
   for (let row = firstRow; row <= lastRow; row++) {
     const line = lines[row];
-    if (code[row] || !isItem(line)) continue;
+    if (carried.has(row) || code[row] || !isItem(line)) continue;
     const lead = /^[ \t]*/.exec(line)![0].length;
     let target = -1;
     for (let above = row - 1; above >= 0 && lines[above].trim() && !code[above]; above--) {
@@ -285,10 +311,25 @@ export function listIndent(value: string, selStart: number, selEnd: number, outd
       }
     }
     if (target < 0) continue;
-    let moved = ' '.repeat(target) + line.slice(lead);
     // Renumbering then gives the item its place, and the marker style, of its new level.
-    moved = moved.replace(/^( *)(?:\d{1,9}|[a-z]{1,6})(?=[.)])/, '$11');
+    const moved = (' '.repeat(target) + line.slice(lead)).replace(/^( *)(?:\d{1,9}|[a-z]{1,6})(?=[.)])/, '$11');
     lines[row] = moved;
+    // The item's nested items and continuation lines move with it, keeping their place under its text.
+    const oldContent = contentColumn(line);
+    const shift = contentColumn(moved) - oldContent;
+    for (let below = row + 1; below < lines.length; below++) {
+      if (!lines[below].trim()) {
+        const nextText = lines.slice(below + 1).find((text) => text.trim());
+        if (nextText === undefined || leadOf(nextText) < oldContent) break;
+        continue;
+      }
+      const belowLead = leadOf(lines[below]);
+      if (belowLead < oldContent) break;
+      lines[below] = shift >= 0 ? ' '.repeat(shift) + lines[below] : lines[below].slice(Math.min(-shift, belowLead));
+      // A nested list changes level too, so it starts that level's count (1, a or i) again.
+      if (NUMBERED_ITEM.test(lines[below])) lines[below] = lines[below].replace(/^( *)(?:\d{1,9}|[a-z]{1,6})(?=[.)])/, '$11');
+      carried.add(below);
+    }
   }
   let next = lines.join('\n');
   if (next === value) return { start: selStart, end: selStart, text: '', caret: selEnd, anchor: selStart };
@@ -315,7 +356,8 @@ export function listIndent(value: string, selStart: number, selEnd: number, outd
 export function toMarkdownLists(text: string): string {
   const lines = text.split('\n');
   const code = codeLines(lines);
-  while (lines.length > 0 && !code[lines.length - 1] && (!lines[lines.length - 1].trim() || EMPTY_ITEM.test(lines[lines.length - 1]))) lines.pop();
+  const unfinished = (row: number) => EMPTY_ITEM.test(lines[row]) && !isTextLetter(lines, row);
+  while (lines.length > 0 && !code[lines.length - 1] && (!lines[lines.length - 1].trim() || unfinished(lines.length - 1))) lines.pop();
   // The indent is removed only from a list whose first item has the composer's indent, and by the same amount
   // from every line of that list (nested items, continuation lines and code blocks), so nesting is kept.
   // A list starts again (and is checked for the indent again) at an item that is not indented under the list's
@@ -326,19 +368,28 @@ export function toMarkdownLists(text: string): string {
   let afterBlank = false;
   // The items this line may be nested in, to tell which lists count with letters.
   const parents: { lead: number; numbered: boolean }[] = [];
+  // Items whose marker got wider or narrower ("j." is sent as "10."): the lines under them move by `delta`.
+  const shifts: { content: number; delta: number }[] = [];
   return lines.map((line, index) => {
-    const item = !code[index] && isListLine(line);
+    const item = !code[index] && isListLine(line) && !isTextLetter(lines, index);
     const lead = /^[ \t]*/.exec(line)![0].length;
+    const original = line;
+    if (line.trim()) while (shifts.length && shifts[shifts.length - 1].content > lead) shifts.pop();
+    const delta = line.trim() ? shifts.reduce((sum, shift) => sum + shift.delta, 0) : 0;
     if (item) {
       while (parents.length && parents[parents.length - 1].lead >= lead) parents.pop();
       const depth = parents.filter((parent) => parent.numbered).length;
       const numbered = NUMBERED_ITEM.exec(line);
       const counted = !!numbered && (/^\d/.test(numbered[2]) || depth > 0);
       if (numbered && counted && !/^\d/.test(numbered[2])) {
-        line = line.slice(0, lead) + parseOrdinal(numbered[2], ordinalStyle(depth)) + line.slice(lead + numbered[2].length);
+        const number = String(parseOrdinal(numbered[2], ordinalStyle(depth)));
+        line = line.slice(0, lead) + number + line.slice(lead + numbered[2].length);
+        if (number.length !== numbered[2].length) shifts.push({ content: contentColumn(original), delta: number.length - numbered[2].length });
       }
       parents.push({ lead, numbered: counted });
     }
+    if (delta > 0) line = ' '.repeat(delta) + line;
+    else if (delta < 0) line = line.slice(Math.min(-delta, lead));
     if (item && (!inList || lead < top || (afterBlank && !strip && lead === COMPOSER_LIST_INDENT.length))) {
       strip = line.startsWith(COMPOSER_LIST_INDENT) ? COMPOSER_LIST_INDENT.length : 0;
       top = contentColumn(line);
