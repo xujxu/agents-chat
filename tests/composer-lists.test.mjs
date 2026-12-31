@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, handleComposerListEnter, handleComposerListInput, listEnter, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, handleComposerListEnter, handleComposerListInput, listEnter, listIndent, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -233,4 +233,31 @@ test('each list is checked for the composer indent on its own when sent', () => 
   assert.equal(send('- first\n\n    1. second'), '- first\n\n1. second', 'a composer list after a pasted list');
   assert.equal(send('    • first\n\n1. second\n    • nested'), '- first\n\n1. second\n    - nested', 'a pasted list after a composer list');
   assert.equal(send('- a\n    - b\n- c'), '- a\n    - b\n- c', 'nesting typed without a blank line is kept');
+});
+
+test('Tab nests a list item under the one above it, and Shift+Tab moves it back out', () => {
+  // "|" marks the caret, "[" and "]" a selection.
+  const tab = (marked, outdent = false) => {
+    const start = marked.search(/[|[]/);
+    const value = marked.replace(/[|[\]]/g, '');
+    const end = marked.includes(']') ? marked.indexOf(']') - 1 : start;
+    const edit = listIndent(value, start, end, outdent);
+    if (!edit) return null;
+    const next = value.slice(0, edit.start) + edit.text + value.slice(edit.end);
+    const from = Math.min(edit.anchor ?? edit.caret, edit.caret);
+    const to = Math.max(edit.anchor ?? edit.caret, edit.caret);
+    return from === to ? next.slice(0, to) + '|' + next.slice(to) : next.slice(0, from) + '[' + next.slice(from, to) + ']' + next.slice(to);
+  };
+  assert.equal(tab('    • a\n    • |'), '    • a\n      • |', 'an empty item made by Enter');
+  assert.equal(tab('    • a\n    • b|'), '    • a\n      • b|');
+  assert.equal(tab('    • a\n      • b|', true), '    • a\n    • b|');
+  assert.equal(tab('    1. a\n    2. b|\n    3. c'), '    1. a\n       1. b|\n    2. c', 'a nested numbered item starts at 1 and the rest renumber');
+  assert.equal(tab('    1. a\n       1. b\n    2. c|'), '    1. a\n       1. b\n       2. c|', 'and continues a nested list above it');
+  assert.equal(tab('    1. a\n       1. b|\n    2. c', true), '    1. a\n    2. b|\n    3. c');
+  assert.equal(tab('    • a\n    • b\n    • c|'), '    • a\n    • b\n      • c|');
+  assert.equal(tab('    • a\n    [• b\n    • c]'), '    • a\n[      • b\n      • c]', 'every selected item moves');
+  assert.equal(tab('    • |a'), '    • |a', 'the first item has nothing to nest under: Tab is kept in the box');
+  assert.equal(tab('    • a|', true), '    • a|', 'a top-level item stays');
+  assert.equal(tab('plain text|'), null, 'Tab outside a list moves focus as usual');
+  assert.equal(tab('```\n    • a\n    • b|'), null, 'not in a code block');
 });

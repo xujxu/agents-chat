@@ -1,9 +1,10 @@
 // Teams-style lists in the plain-text composer. Typing "- ", "* " or "1. " at the start of a line starts an
 // indented list item ("- " shows a "•" bullet); Enter on a list line starts the next item, and Enter on an
-// empty item ends the list. Numbered items stay in order as lines are added or removed.
+// empty item ends the list. Tab nests an item under the one above it and Shift+Tab moves it out a level.
+// Numbered items stay in order as lines are added or removed.
 // The text stays Markdown: toMarkdownLists turns the bullets back into "- " when the message is sent.
 
-export type ComposerEdit = { start: number; end: number; text: string; caret: number };
+export type ComposerEdit = { start: number; end: number; text: string; caret: number; /** The other end of the selection, if any. */ anchor?: number };
 
 export const COMPOSER_BULLET = '•';
 /** Shown before a top-level list item so the list stands out from the text; removed when the message is sent. */
@@ -199,6 +200,57 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
 }
 
 /**
+ * Tab (or Shift+Tab with `outdent`) on list items: nests each selected item under the item above it at the same
+ * level, or moves it out to its parent's level. A nested numbered item starts at 1 unless it continues a list.
+ * Returns null if the caret isn't on a list item; a no-op edit if the items can't move, so Tab stays in the box.
+ */
+export function listIndent(value: string, selStart: number, selEnd: number, outdent: boolean): ComposerEdit | null {
+  if (inCodeBlock(value, selStart)) return null;
+  const lines = value.split('\n');
+  const isItem = (line: string) => LIST_ITEM.test(line) || NUMBERED_ITEM.test(line);
+  const firstRow = value.slice(0, selStart).split('\n').length - 1;
+  let lastRow = value.slice(0, selEnd).split('\n').length - 1;
+  if (lastRow > firstRow && selEnd === lineStartAt(value, selEnd)) lastRow--;
+  if (!isItem(lines[firstRow])) return null;
+
+  const code = codeLines(lines);
+  const caretColumn = selStart - lineStartAt(value, selStart);
+  const caretLine = lines[firstRow];
+  for (let row = firstRow; row <= lastRow; row++) {
+    const line = lines[row];
+    if (code[row] || !isItem(line)) continue;
+    const lead = /^[ \t]*/.exec(line)![0].length;
+    let target = -1;
+    for (let above = row - 1; above >= 0 && lines[above].trim() && !code[above]; above--) {
+      if (!isItem(lines[above])) continue;
+      const aboveLead = /^[ \t]*/.exec(lines[above])![0].length;
+      if (outdent ? aboveLead < lead : aboveLead <= lead) {
+        target = outdent ? aboveLead : aboveLead === lead ? contentColumn(lines[above]) : -1;
+        break;
+      }
+    }
+    if (target < 0) continue;
+    let moved = ' '.repeat(target) + line.slice(lead);
+    if (!outdent) moved = moved.replace(/^( *)\d{1,9}(?=[.)])/, '$11');
+    lines[row] = moved;
+  }
+  let next = lines.join('\n');
+  if (next === value) return { start: selStart, end: selStart, text: '', caret: selEnd, anchor: selStart };
+
+  const rowStart = (text: string, row: number) => text.split('\n').slice(0, row).reduce((sum, line) => sum + line.length + 1, 0);
+  if (selStart === selEnd) {
+    const oldContent = contentColumn(caretLine);
+    let caret = rowStart(next, firstRow) + contentColumn(lines[firstRow]) + Math.max(0, caretColumn - oldContent);
+    const renumbered = renumberLists(next, caret);
+    if (renumbered) ({ value: next, caret } = renumbered);
+    return diffEdit(value, next, caret);
+  }
+  const renumbered = renumberLists(next, rowStart(next, firstRow));
+  if (renumbered) next = renumbered.value;
+  const anchor = rowStart(next, firstRow);
+  return { ...diffEdit(value, next, anchor), anchor, caret: rowStart(next, lastRow) + next.split('\n')[lastRow].length };
+}
+/**
  * Turns the composer's lists back into Markdown, outside code blocks: bullets become "- " and the list indent
  * the composer adds is removed. An unfinished last item (the "• " or "2. " that Enter leaves behind) is dropped.
  * Call it before trimming, while the space after the marker is still there.
@@ -249,7 +301,7 @@ export function applyComposerEdit(el: HTMLTextAreaElement, edit: ComposerEdit) {
       applyingEdit = false;
     }
   }
-  el.setSelectionRange(edit.caret, edit.caret);
+  el.setSelectionRange(Math.min(edit.anchor ?? edit.caret, edit.caret), Math.max(edit.anchor ?? edit.caret, edit.caret));
 }
 
 /** Composer keydown: handles Enter on a list line. Returns true if the key was handled. */
@@ -260,6 +312,17 @@ export function handleComposerListEnter(event: { key: string; shiftKey: boolean;
   if (!edit) return false;
   // An IME (phone keyboard, CJK input) still owns this Enter: leave it to the IME, but never send a half-typed list.
   if (event.nativeEvent.isComposing) return true;
+  event.preventDefault();
+  applyComposerEdit(el, edit);
+  return true;
+}
+
+/** Composer keydown: Tab / Shift+Tab on a list item nests it or moves it out. Returns true if the key was handled. */
+export function handleComposerListTab(event: { key: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; nativeEvent: { isComposing?: boolean }; currentTarget: HTMLTextAreaElement; preventDefault(): void }) {
+  if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return false;
+  const el = event.currentTarget;
+  const edit = listIndent(el.value, el.selectionStart ?? 0, el.selectionEnd ?? 0, event.shiftKey);
+  if (!edit) return false;
   event.preventDefault();
   applyComposerEdit(el, edit);
   return true;

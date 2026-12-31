@@ -219,3 +219,36 @@ test('composer lists: a pasted list starts on its own line and continues the num
   await paste('<p>no <b>list</b> here</p>');
   await expect(box).toHaveValue('plain', { timeout: 1000 });
 });
+
+test('composer lists: Tab nests an item, Shift+Tab moves it back, and Tab outside a list still moves focus', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'phone keyboards have no Tab key');
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('- one');
+  await box.press('Enter');
+  await box.press('Tab');
+  await box.pressSequentially('sub');
+  await expect(box).toHaveValue('    • one\n      • sub');
+  await expect(box).toBeFocused();
+  await box.press('Enter');
+  await box.press('Shift+Tab');
+  await box.pressSequentially('two');
+  await expect(box).toHaveValue('    • one\n      • sub\n    • two');
+  await box.press('Enter');
+  await box.press('Enter');
+  await box.pressSequentially('1. a');
+  await box.press('Enter');
+  await box.press('Tab');
+  await box.pressSequentially('b');
+  await expect(box).toHaveValue('    • one\n      • sub\n    • two\n\n    1. a\n       1. b');
+  await box.press('Control+Enter');
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
+    .toEqual(['- one\n  - sub\n- two\n\n1. a\n   1. b']);
+
+  await box.pressSequentially('plain');
+  await box.press('Tab');
+  await expect(box).not.toBeFocused();
+  await expect(box).toHaveValue('plain');
+});
