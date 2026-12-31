@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, handleComposerListEnter, handleComposerListInput, listEnter, listIndent, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listIndent, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -251,13 +251,40 @@ test('Tab nests a list item under the one above it, and Shift+Tab moves it back 
   assert.equal(tab('    • a\n    • |'), '    • a\n      • |', 'an empty item made by Enter');
   assert.equal(tab('    • a\n    • b|'), '    • a\n      • b|');
   assert.equal(tab('    • a\n      • b|', true), '    • a\n    • b|');
-  assert.equal(tab('    1. a\n    2. b|\n    3. c'), '    1. a\n       1. b|\n    2. c', 'a nested numbered item starts at 1 and the rest renumber');
-  assert.equal(tab('    1. a\n       1. b\n    2. c|'), '    1. a\n       1. b\n       2. c|', 'and continues a nested list above it');
-  assert.equal(tab('    1. a\n       1. b|\n    2. c', true), '    1. a\n    2. b|\n    3. c');
+  assert.equal(tab('    1. a\n    2. b|\n    3. c'), '    1. a\n       a. b|\n    2. c', 'a nested numbered item starts at a, and the rest renumber');
+  assert.equal(tab('    1. a\n       a. b\n    2. c|'), '    1. a\n       a. b\n       b. c|', 'and continues a nested list above it');
+  assert.equal(tab('    1. a\n       a. b|\n    2. c', true), '    1. a\n    2. b|\n    3. c');
   assert.equal(tab('    • a\n    • b\n    • c|'), '    • a\n    • b\n      • c|');
   assert.equal(tab('    • a\n    [• b\n    • c]'), '    • a\n[      • b\n      • c]', 'every selected item moves');
   assert.equal(tab('    • |a'), '    • |a', 'the first item has nothing to nest under: Tab is kept in the box');
   assert.equal(tab('    • a|', true), '    • a|', 'a top-level item stays');
   assert.equal(tab('plain text|'), null, 'Tab outside a list moves focus as usual');
   assert.equal(tab('```\n    • a\n    • b|'), null, 'not in a code block');
+});
+
+test('nested numbered lists count with letters, then roman numerals, and are sent as numbers', () => {
+  for (const [n, alpha, roman] of [[1, 'a', 'i'], [4, 'd', 'iv'], [9, 'i', 'ix'], [26, 'z', 'xxvi'], [27, 'aa', 'xxvii']]) {
+    assert.equal(formatOrdinal(n, 'alpha'), alpha);
+    assert.equal(formatOrdinal(n, 'roman'), roman);
+    assert.equal(parseOrdinal(alpha, 'alpha'), n);
+    assert.equal(parseOrdinal(roman, 'roman'), n);
+  }
+  const deep = '    1. a\n       1. x\n       1. y\n          1. deep\n          1. more\n    1. b';
+  assert.equal(renumberLists(deep, 3)?.value, '    1. a\n       a. x\n       b. y\n          i. deep\n          ii. more\n    2. b');
+  assert.equal(renumberLists('    a. note\n    c. more', 3), null, 'letters outside a numbered list are text');
+  assert.equal(renumberLists('    • a\n      1. x\n      3. y', 3)?.value, '    • a\n      1. x\n      2. y', 'a numbered list under a bullet counts with numbers');
+  assert.equal(enter('    1. a\n       a. x'), '    1. a\n       a. x\n       b. |');
+  assert.equal(enter('    1. a\n       a. x\n          i. deep'), '    1. a\n       a. x\n          i. deep\n          ii. |');
+  assert.equal(enter('    1. a\n       b.'), '    1. a\n       b. |', 'a letter whose space was deleted');
+  const send = (text) => toMarkdownLists(text).trim();
+  assert.equal(send('    1. a\n       a. x\n       b. y\n          i. deep\n          ii. more\n    2. b'), '1. a\n   1. x\n   2. y\n      1. deep\n      2. more\n2. b');
+  assert.equal(send('    1. a\n       a. x\n       b. '), '1. a\n   1. x', 'an unfinished lettered item is dropped');
+  assert.equal(send('Note:\n    a. not a list'), 'Note:\na. not a list');
+});
+
+test('a pasted nested numbered list keeps its letters and roman numerals', () => {
+  const html = el('OL', [el('LI', ['a', el('OL', [el('LI', ['x']), el('LI', ['y', el('OL', [el('LI', ['deep'])])])])]), el('LI', ['b'])]);
+  const text = htmlToComposerText(el('BODY', [html]));
+  assert.equal(text, '    1. a\n       a. x\n       b. y\n          i. deep\n    2. b');
+  assert.equal(toMarkdownLists(text), '1. a\n   1. x\n   2. y\n      1. deep\n2. b');
 });

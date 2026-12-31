@@ -242,7 +242,7 @@ test('composer lists: Tab nests an item, Shift+Tab moves it back, and Tab outsid
   await box.press('Enter');
   await box.press('Tab');
   await box.pressSequentially('b');
-  await expect(box).toHaveValue('    • one\n      • sub\n    • two\n\n    1. a\n       1. b');
+  await expect(box).toHaveValue('    • one\n      • sub\n    • two\n\n    1. a\n       a. b');
   await box.press('Control+Enter');
   await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
     .toEqual(['- one\n  - sub\n- two\n\n1. a\n   1. b']);
@@ -251,4 +251,32 @@ test('composer lists: Tab nests an item, Shift+Tab moves it back, and Tab outsid
   await box.press('Tab');
   await expect(box).not.toBeFocused();
   await expect(box).toHaveValue('plain');
+});
+
+test('composer lists: nested numbered items show letters, are sent as numbers, and paste back with letters', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('    1. first\n       1. sub one\n       1. sub two\n          1. deep\n    1. second');
+  // Typing at the end renumbers the list into 1, a, b, i, 2.
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length));
+  await box.pressSequentially('!');
+  await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
+    .toEqual(['1. first\n   1. sub one\n   2. sub two\n      1. deep\n2. second!']);
+
+  const sent = page.locator('.message.user .messageContent', { has: page.locator('li', { hasText: 'sub two' }) }).last();
+  await expect(sent.locator('ol ol li', { hasText: 'sub two' })).toBeVisible();
+  const styles = await sent.evaluate((el) => [...el.querySelectorAll('ol')].map((ol) => getComputedStyle(ol).listStyleType));
+  expect(styles).toEqual(['decimal', 'lower-alpha', 'lower-roman']);
+
+  const html = await sent.evaluate((el) => el.innerHTML);
+  await box.evaluate((el: HTMLTextAreaElement, copied: string) => {
+    const data = new DataTransfer();
+    data.setData('text/html', copied);
+    data.setData('text/plain', 'first\nsub one\nsub two\ndeep\nsecond!');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, html);
+  await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
 });

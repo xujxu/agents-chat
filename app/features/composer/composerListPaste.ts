@@ -1,7 +1,7 @@
 // Pasting a copied list keeps it a list. Browsers copy a rendered <ul>/<ol> as plain lines without bullets or
 // numbers, so a paste whose HTML has list items is rebuilt from the HTML in the composer's list format.
 
-import { applyComposerEdit, COMPOSER_BULLET, COMPOSER_LIST_INDENT, inCodeBlock, withRenumbering } from './composerListHelpers.ts';
+import { applyComposerEdit, COMPOSER_BULLET, COMPOSER_LIST_INDENT, formatOrdinal, inCodeBlock, ordinalStyle, withRenumbering } from './composerListHelpers.ts';
 
 /** The parts of a DOM node the conversion reads, so that it can run without a browser. */
 export type PastedNode = {
@@ -20,13 +20,14 @@ const PARAGRAPHS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE
 // Blocks that only start a new line.
 const LINES = new Set(['DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'NAV', 'ASIDE', 'TR', 'DT', 'DD', 'FIGCAPTION', 'DETAILS', 'SUMMARY']);
 
-/** Converts pasted HTML (the clipboard's body) to composer text, keeping lists as "•" and numbered items. */
+/** Converts pasted HTML (the clipboard's body) to composer text, keeping lists as "•" and numbered items ("1.", then "a." and "i." when nested). */
 export function htmlToComposerText(root: PastedNode): string {
   const out: string[] = [];
   let text = '';
   let marker: string | null = null; // the list marker the next line starts with
   let indent = ''; // continuation indent inside the current list item
   let depth = 0;
+  let numberedDepth = 0; // the numbered lists the current one is inside
   let blankBefore = false;
 
   const push = (line: string) => {
@@ -59,10 +60,12 @@ export function htmlToComposerText(root: PastedNode): string {
       let firstItem = true;
       if (!Number.isFinite(number)) number = 1;
       depth++;
+      const style = ordinalStyle(numberedDepth);
+      if (name === 'OL') numberedDepth++;
       for (const child of Array.from(node.childNodes)) {
         if (child.nodeType !== ELEMENT_NODE || child.nodeName.toUpperCase() !== 'LI') { walk(child); continue; }
         endLine();
-        const label = name === 'OL' ? `${number++}.` : COMPOSER_BULLET;
+        const label = name === 'OL' ? `${formatOrdinal(number++, style)}.` : COMPOSER_BULLET;
         marker = `${itemIndent}${label} `;
         // Lines inside the item line up with its text; a "•" is sent as "- ", two characters wide.
         indent = itemIndent + ' '.repeat((name === 'OL' ? label.length : 1) + 1);
@@ -74,6 +77,7 @@ export function htmlToComposerText(root: PastedNode): string {
         marker = null;
       }
       depth--;
+      if (name === 'OL') numberedDepth--;
       indent = savedIndent;
       if (depth === 0) paragraphBreak();
       return;

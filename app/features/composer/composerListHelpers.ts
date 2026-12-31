@@ -10,13 +10,56 @@ export const COMPOSER_BULLET = '•';
 /** Shown before a top-level list item so the list stands out from the text; removed when the message is sent. */
 export const COMPOSER_LIST_INDENT = '    ';
 
-// A list item: "•" (its space may have been deleted), "-", "*", or "1." / "1)", then a space.
-const LIST_ITEM = /^([ \t]*)(?:•[ \t]?|[-*][ \t]|(\d{1,9})([.)])[ \t])/;
+// A numbered item's marker: a number, or (only on an indented line, as in a nested list) a letter or roman numeral.
+const ORDINAL = String.raw`(?:\d{1,9}|(?<=[ \t])(?:[a-z]{1,2}|[ivxl]{3,6}))`;
+// A list item: "•" (its space may have been deleted), "-", "*", or "1." / "1)" / "a." / "ii.", then a space.
+const LIST_ITEM = new RegExp(String.raw`^([ \t]*)(?:•[ \t]?|[-*][ \t]|(${ORDINAL})([.)])[ \t])`);
 // A marker whose space was deleted, with nothing after it.
-const BARE_ITEM = /^([ \t]*)(?:•|\d{1,9}[.)])$/;
-const EMPTY_ITEM = /^[ \t]*(?:•[ \t]*|(?:[-*]|\d{1,9}[.)])[ \t]+|[ \t]+\d{1,9}[.)])$/;
-const NUMBERED_ITEM = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/;
+const BARE_ITEM = new RegExp(String.raw`^([ \t]*)(?:•|${ORDINAL}[.)])$`);
+const EMPTY_ITEM = new RegExp(String.raw`^[ \t]*(?:•[ \t]*|(?:[-*]|${ORDINAL}[.)])[ \t]+|[ \t]+${ORDINAL}[.)])$`);
+const NUMBERED_ITEM = new RegExp(String.raw`^([ \t]*)(${ORDINAL})([.)])(?=[ \t]|$)`);
 const BULLET_ITEM = /^([ \t]*)(?:•|[-*][ \t])/;
+
+// As in Word and Teams, nested numbered lists count 1, 2, 3, then a, b, c, then i, ii, iii, then start over.
+export type OrdinalStyle = 'decimal' | 'alpha' | 'roman';
+const ORDINAL_STYLES: OrdinalStyle[] = ['decimal', 'alpha', 'roman'];
+const ROMAN: [number, string][] = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']];
+
+/** The marker style of a numbered list inside `depth` numbered lists. */
+export function ordinalStyle(depth: number): OrdinalStyle {
+  return ORDINAL_STYLES[depth % ORDINAL_STYLES.length];
+}
+
+/** `n` as a list marker in `style`: 3 is "3", "c" or "iii". */
+export function formatOrdinal(n: number, style: OrdinalStyle): string {
+  if (style === 'decimal' || n < 1) return String(n);
+  if (style === 'roman') {
+    let text = '';
+    for (const [value, numeral] of ROMAN) while (n >= value) { text += numeral; n -= value; }
+    return text;
+  }
+  let text = '';
+  for (; n > 0; n = Math.floor((n - 1) / 26)) text = String.fromCharCode(97 + ((n - 1) % 26)) + text;
+  return text;
+}
+
+/** The number a marker stands for; a marker that could be a letter or a roman numeral ("i") is read in `style`. */
+export function parseOrdinal(marker: string, style: OrdinalStyle): number {
+  if (/^\d+$/.test(marker)) return Number(marker);
+  const alpha = [...marker].reduce((n, char) => n * 26 + char.charCodeAt(0) - 96, 0);
+  let roman = 0;
+  for (let rest = marker; rest;) {
+    const match = ROMAN.find(([, numeral]) => rest.startsWith(numeral));
+    if (!match) { roman = 0; break; }
+    roman += match[0];
+    rest = rest.slice(match[1].length);
+  }
+  const isRoman = roman > 0 && formatOrdinal(roman, 'roman') === marker;
+  if (style === 'alpha') return alpha;
+  if (style === 'roman') return isRoman ? roman : alpha;
+  return isRoman && marker.length > 1 ? roman : alpha;
+}
+
 const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 
 type Fence = { char: string; length: number } | null;
@@ -84,17 +127,25 @@ export function bulletAutoFormat(value: string, caret: number): ComposerEdit | n
 
 /** The column where a list item's text starts: after its indent, its marker and one space. */
 function contentColumn(line: string) {
-  return /^[ \t]*(?:•|[-*]|\d{1,9}[.)])[ \t]?/.exec(line)![0].length;
+  return new RegExp(String.raw`^[ \t]*(?:•|[-*]|${ORDINAL}[.)])[ \t]?`).exec(line)![0].length;
+}
+
+/** The number of numbered lists that `levels` (the open list levels, by indent) put an item at `lead` inside. */
+function numberedDepth(levels: Map<number, { delimiter: string | null }>, lead: number) {
+  let depth = 0;
+  for (const [level, state] of levels) if (level < lead && state.delimiter !== null) depth++;
+  return depth;
 }
 
 /**
  * Keeps numbered items in order: in the paragraph around the caret (lines between blank lines), each numbered
  * item that follows another at the same indent gets the next number. A line that is not indented under an
- * item ends that item's list. When a number gains or loses a digit, the lines under its item move with it.
+ * item ends that item's list. A nested numbered list counts with letters, and one inside that with roman
+ * numerals. When a marker gets longer or shorter, the lines under its item move with it.
  * Returns null if nothing changes.
  */
 export function renumberLists(value: string, caret: number): { value: string; caret: number } | null {
-  if (!/\d[.)]/.test(value)) return null;
+  if (!/[\da-z][.)]/.test(value)) return null;
   const lines = value.split('\n');
   const code = codeLines(lines);
   const row = value.slice(0, caret).split('\n').length - 1;
@@ -114,7 +165,9 @@ export function renumberLists(value: string, caret: number): { value: string; ca
     const lead = /^[ \t]*/.exec(line)![0].length;
     while (shifts.length && shifts[shifts.length - 1].content > lead) shifts.pop();
     const delta = shifts.reduce((sum, shift) => sum + shift.delta, 0);
-    const numbered = NUMBERED_ITEM.exec(line);
+    let numbered = NUMBERED_ITEM.exec(line);
+    // A letter outside any numbered list is text ("    a. note"), not an item.
+    if (numbered && !/^\d/.test(numbered[2]) && numberedDepth(levels, lead) === 0) numbered = null;
     const item = numbered ?? BULLET_ITEM.exec(line);
     for (const [level, state] of levels) if (item ? level > lead : state.content > lead) levels.delete(level);
 
@@ -124,17 +177,18 @@ export function renumberLists(value: string, caret: number): { value: string; ca
       const content = contentColumn(line);
       if (!numbered) levels.set(lead, { delimiter: null, number: 0, content });
       else {
-        const [, , digits, delimiter] = numbered;
+        const [, , marker, delimiter] = numbered;
+        const style = ordinalStyle(numberedDepth(levels, lead));
         const previous = levels.get(lead);
-        const number = previous && previous.delimiter === delimiter ? previous.number + 1 : Number(digits);
+        const number = previous && previous.delimiter === delimiter ? previous.number + 1 : parseOrdinal(marker, style);
         levels.set(lead, { delimiter, number, content });
-        if (number !== Number(digits)) {
-          const text = String(number);
-          next = line.slice(0, lead) + text + line.slice(lead + digits.length);
-          const to = lead + digits.length;
-          if (column >= to) column += text.length - digits.length;
+        const text = formatOrdinal(number, style);
+        if (text !== marker && !(style === 'decimal' && Number(marker) === number)) {
+          next = line.slice(0, lead) + text + line.slice(lead + marker.length);
+          const to = lead + marker.length;
+          if (column >= to) column += text.length - marker.length;
           else if (column > lead) column = lead + text.length;
-          if (text.length !== digits.length) shifts.push({ content, delta: text.length - digits.length });
+          if (text.length !== marker.length) shifts.push({ content, delta: text.length - marker.length });
         }
       }
     }
@@ -194,14 +248,15 @@ export function listEnter(value: string, selStart: number, selEnd: number): Comp
     const text = previousLine.trim() ? '\n' : '';
     return withRenumbering(value, { start, end, text, caret: start + text.length });
   }
-  const next = number ? `${Number(number) + 1}${delimiter}` : prefix.trimStart()[0];
+  // A letter or roman numeral is copied; renumbering then gives the new item its place in the list.
+  const next = number ? `${/^\d/.test(number) ? Number(number) + 1 : number}${delimiter}` : prefix.trimStart()[0];
   const text = `\n${indent}${next} `;
   return withRenumbering(value, { start: from, end: to, text, caret: from + text.length });
 }
 
 /**
  * Tab (or Shift+Tab with `outdent`) on list items: nests each selected item under the item above it at the same
- * level, or moves it out to its parent's level. A nested numbered item starts at 1 unless it continues a list.
+ * level, or moves it out to its parent's level. A moved numbered item starts its level's list unless it continues one.
  * Returns null if the caret isn't on a list item; a no-op edit if the items can't move, so Tab stays in the box.
  */
 export function listIndent(value: string, selStart: number, selEnd: number, outdent: boolean): ComposerEdit | null {
@@ -231,7 +286,8 @@ export function listIndent(value: string, selStart: number, selEnd: number, outd
     }
     if (target < 0) continue;
     let moved = ' '.repeat(target) + line.slice(lead);
-    if (!outdent) moved = moved.replace(/^( *)\d{1,9}(?=[.)])/, '$11');
+    // Renumbering then gives the item its place, and the marker style, of its new level.
+    moved = moved.replace(/^( *)(?:\d{1,9}|[a-z]{1,6})(?=[.)])/, '$11');
     lines[row] = moved;
   }
   let next = lines.join('\n');
@@ -250,9 +306,10 @@ export function listIndent(value: string, selStart: number, selEnd: number, outd
   const anchor = rowStart(next, firstRow);
   return { ...diffEdit(value, next, anchor), anchor, caret: rowStart(next, lastRow) + next.split('\n')[lastRow].length };
 }
+
 /**
  * Turns the composer's lists back into Markdown, outside code blocks: bullets become "- " and the list indent
- * the composer adds is removed. An unfinished last item (the "• " or "2. " that Enter leaves behind) is dropped.
+ * the composer adds is removed, and nested "a." and "ii." items get their numbers back. An unfinished last item (the "• " or "2. " that Enter leaves behind) is dropped.
  * Call it before trimming, while the space after the marker is still there.
  */
 export function toMarkdownLists(text: string): string {
@@ -267,16 +324,28 @@ export function toMarkdownLists(text: string): string {
   let strip = 0;
   let top = 0;
   let afterBlank = false;
+  // The items this line may be nested in, to tell which lists count with letters.
+  const parents: { lead: number; numbered: boolean }[] = [];
   return lines.map((line, index) => {
     const item = !code[index] && isListLine(line);
     const lead = /^[ \t]*/.exec(line)![0].length;
+    if (item) {
+      while (parents.length && parents[parents.length - 1].lead >= lead) parents.pop();
+      const depth = parents.filter((parent) => parent.numbered).length;
+      const numbered = NUMBERED_ITEM.exec(line);
+      const counted = !!numbered && (/^\d/.test(numbered[2]) || depth > 0);
+      if (numbered && counted && !/^\d/.test(numbered[2])) {
+        line = line.slice(0, lead) + parseOrdinal(numbered[2], ordinalStyle(depth)) + line.slice(lead + numbered[2].length);
+      }
+      parents.push({ lead, numbered: counted });
+    }
     if (item && (!inList || lead < top || (afterBlank && !strip && lead === COMPOSER_LIST_INDENT.length))) {
       strip = line.startsWith(COMPOSER_LIST_INDENT) ? COMPOSER_LIST_INDENT.length : 0;
       top = contentColumn(line);
     }
     // A blank line keeps an item open: an indented line after it is still part of the item.
     if (item) inList = true;
-    else if (line.trim() && lead === 0) inList = false;
+    else if (line.trim() && lead === 0) { inList = false; parents.length = 0; }
     afterBlank = !code[index] && !line.trim();
     if (inList && strip && lead >= strip) line = line.slice(strip);
     return code[index] ? line : line.replace(/^([ \t]*)•[ \t]?/, '$1- ');
