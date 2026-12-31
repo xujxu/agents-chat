@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { installMobileChatFixture, loginMobileFixture } from './helpers/mobileChatFixture';
 import { createSlowAgent, deleteAgent, login, startBusyChat } from './followupQueueHelpers';
 
-test('composer lists: "- " shows a bullet, Enter continues the list, Enter twice ends it, and Markdown is sent', async ({ page }) => {
+test('composer lists: "- " shows an indented bullet, Enter continues the list, Enter twice ends it, and Markdown is sent', async ({ page }) => {
   const fixture = await installMobileChatFixture(page);
   await loginMobileFixture(page);
   const box = page.locator('textarea.composerTextarea');
@@ -10,19 +10,19 @@ test('composer lists: "- " shows a bullet, Enter continues the list, Enter twice
   await box.pressSequentially('Plan:');
   await box.press('Shift+Enter');
   await box.pressSequentially('- first');
-  await expect(box).toHaveValue('Plan:\n• first');
+  await expect(box).toHaveValue('Plan:\n    • first');
   await box.press('Enter');
   await box.pressSequentially('second');
   await box.press('Enter');
   await box.press('Enter');
-  await expect(box).toHaveValue('Plan:\n• first\n• second\n\n');
+  await expect(box).toHaveValue('Plan:\n    • first\n    • second\n\n');
   await box.pressSequentially('1. step');
   await box.press('Enter');
   await box.pressSequentially('next');
   await box.press('Enter');
   await box.press('Enter');
   await box.pressSequentially('Thanks');
-  await expect(box).toHaveValue('Plan:\n• first\n• second\n\n1. step\n2. next\n\nThanks');
+  await expect(box).toHaveValue('Plan:\n    • first\n    • second\n\n    1. step\n    2. next\n\nThanks');
   expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
 
   await box.press('Enter');
@@ -41,11 +41,11 @@ test('composer lists: an open @mention palette still owns Enter inside a list it
   await expect(page.locator('.mentionDropdown .mentionItem', { hasText: '@beta' })).toBeVisible();
   await box.press('Enter');
   await expect(page.locator('.mentionDropdown')).toHaveCount(0);
-  await expect(box).toHaveValue(/^• ask @beta\s*$/);
+  await expect(box).toHaveValue(/^    • ask @beta\s*$/);
   expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
   await box.pressSequentially('review');
   await box.press('Enter');
-  await expect(box).toHaveValue(/^• ask @beta\s*review\n• $/);
+  await expect(box).toHaveValue(/^    • ask @beta\s*review\n    • $/);
 });
 
 test('composer lists: Shift+Enter, Ctrl+Z and Ctrl+Enter keep their meaning inside a list', async ({ page, isMobile }) => {
@@ -55,7 +55,7 @@ test('composer lists: Shift+Enter, Ctrl+Z and Ctrl+Enter keep their meaning insi
   const box = page.locator('textarea.composerTextarea');
   await box.click();
   await box.pressSequentially('- ');
-  await expect(box).toHaveValue('• ');
+  await expect(box).toHaveValue('    • ');
   await box.press('ControlOrMeta+z');
   await expect(box).toHaveValue('- ', { timeout: 2000 });
   await box.press('ControlOrMeta+a');
@@ -63,7 +63,7 @@ test('composer lists: Shift+Enter, Ctrl+Z and Ctrl+Enter keep their meaning insi
   await box.pressSequentially('- one');
   await box.press('Shift+Enter');
   await box.pressSequentially('more');
-  await expect(box).toHaveValue('• one\nmore');
+  await expect(box).toHaveValue('    • one\nmore');
   await box.press('Shift+Enter');
   await box.pressSequentially('- two');
   expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
@@ -100,8 +100,183 @@ test('composer lists: sending with an unfinished bullet drops it', async ({ page
   await box.click();
   await box.pressSequentially('- first');
   await box.press('Enter');
-  await expect(box).toHaveValue('• first\n• ');
+  await expect(box).toHaveValue('    • first\n    • ');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
     .toEqual(['- first']);
+});
+
+test('composer lists: inserting a numbered item renumbers the rest, and a deleted space keeps the empty item', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('1. one');
+  await box.press('Enter');
+  await box.pressSequentially('two');
+  await box.press('Enter');
+  await box.pressSequentially('three');
+  await expect(box).toHaveValue('    1. one\n    2. two\n    3. three');
+
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(10, 10));
+  await box.press('Enter');
+  await box.pressSequentially('inserted');
+  await expect(box).toHaveValue('    1. one\n    2. inserted\n    3. two\n    4. three');
+
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length));
+  await box.press('Enter');
+  await box.press('Backspace');
+  await expect(box).toHaveValue('    1. one\n    2. inserted\n    3. two\n    4. three\n    5.');
+  await box.press('Enter');
+  await expect(box).toHaveValue('    1. one\n    2. inserted\n    3. two\n    4. three\n    5. ');
+  await box.press('Enter');
+  await expect(box).toHaveValue('    1. one\n    2. inserted\n    3. two\n    4. three\n\n');
+  await box.pressSequentially('Thanks');
+  expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
+
+  await box.press('Enter');
+  await expect.poll(() => fixture.acpRequests.find(request => request.action === 'send')?.text)
+    .toBe('1. one\n2. inserted\n3. two\n4. three\n\nThanks');
+});
+
+test('composer lists: a list copied from a sent message pastes back as a list', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('Plan:');
+  await box.press('Shift+Enter');
+  await box.pressSequentially('- first');
+  await box.press('Enter');
+  await box.pressSequentially('second');
+  await box.press('Enter');
+  await box.press('Enter');
+  await box.pressSequentially('1. step');
+  await box.press('Enter');
+  await box.pressSequentially('next');
+  const typed = await box.inputValue();
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').length).toBe(1);
+  const sent = page.locator('.message.user .messageContent', { has: page.locator('li', { hasText: 'second' }) }).last();
+  await expect(sent.locator('ol li', { hasText: 'next' })).toBeVisible();
+
+  // The HTML a browser puts on the clipboard when the message is selected and copied.
+  const html = await sent.evaluate((el) => el.innerHTML);
+  await box.click();
+  await box.evaluate((el: HTMLTextAreaElement, copied: string) => {
+    const data = new DataTransfer();
+    data.setData('text/html', copied);
+    data.setData('text/plain', 'Plan:\nfirst\nsecond\nstep\nnext');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, html);
+  await expect(box).toHaveValue('Plan:\n\n    • first\n    • second\n\n    1. step\n    2. next');
+  expect(typed).toBe('Plan:\n    • first\n    • second\n\n    1. step\n    2. next');
+});
+
+test('composer lists: deleting a numbered item renumbers the rest, and restoring a space never moves the caret', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('    1. one\n    2. two\n    3. three\n    4. four');
+  // Select the whole "2. two" line and delete it.
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(10, 21));
+  await box.press('Backspace');
+  await expect(box).toHaveValue('    1. one\n    2. three\n    3. four');
+
+  // A list without the composer indent (an older draft or pasted text): putting back the space after "2."
+  // must not indent the line or move the caret.
+  await box.fill('1. a\n2.');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length));
+  await box.press('Enter');
+  await box.pressSequentially('b');
+  await expect(box).toHaveValue('1. a\n2. b');
+  expect(fixture.acpRequests.filter(request => request.action === 'send')).toHaveLength(0);
+});
+
+test('composer lists: a pasted list starts on its own line and continues the numbering of the list it joins', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  const paste = (html: string) => box.evaluate((el: HTMLTextAreaElement, copied: string) => {
+    const data = new DataTransfer();
+    data.setData('text/html', copied);
+    data.setData('text/plain', copied.replace(/<[^>]+>/g, ' '));
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, html);
+
+  await box.fill('See:');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(4, 4));
+  await paste('<ul><li>x</li><li>y</li></ul>');
+  await expect(box).toHaveValue('See:\n    • x\n    • y');
+
+  await box.fill('    1. a\n    2. b');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(8, 8));
+  await paste('<ol><li>x</li><li>y</li></ol>');
+  await expect(box).toHaveValue('    1. a\n    2. x\n    3. y\n    4. b');
+
+  await box.fill('plain');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(5, 5));
+  await paste('<p>no <b>list</b> here</p>');
+  await expect(box).toHaveValue('plain', { timeout: 1000 });
+});
+
+test('composer lists: Tab nests an item, Shift+Tab moves it back, and Tab outside a list still moves focus', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'phone keyboards have no Tab key');
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('- one');
+  await box.press('Enter');
+  await box.press('Tab');
+  await box.pressSequentially('sub');
+  await expect(box).toHaveValue('    • one\n      • sub');
+  await expect(box).toBeFocused();
+  await box.press('Enter');
+  await box.press('Shift+Tab');
+  await box.pressSequentially('two');
+  await expect(box).toHaveValue('    • one\n      • sub\n    • two');
+  await box.press('Enter');
+  await box.press('Enter');
+  await box.pressSequentially('1. a');
+  await box.press('Enter');
+  await box.press('Tab');
+  await box.pressSequentially('b');
+  await expect(box).toHaveValue('    • one\n      • sub\n    • two\n\n    1. a\n       a. b');
+  await box.press('Control+Enter');
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
+    .toEqual(['- one\n  - sub\n- two\n\n1. a\n   1. b']);
+
+  await box.pressSequentially('plain');
+  await box.press('Tab');
+  await expect(box).not.toBeFocused();
+  await expect(box).toHaveValue('plain');
+});
+
+test('composer lists: nested numbered items show letters, are sent as numbers, and paste back with letters', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('    1. first\n       1. sub one\n       1. sub two\n          1. deep\n    1. second');
+  // Typing at the end renumbers the list into 1, a, b, i, 2.
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length));
+  await box.pressSequentially('!');
+  await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect.poll(() => fixture.acpRequests.filter(request => request.action === 'send').map(request => request.text))
+    .toEqual(['1. first\n   1. sub one\n   2. sub two\n      1. deep\n2. second!']);
+
+  const sent = page.locator('.message.user .messageContent', { has: page.locator('li', { hasText: 'sub two' }) }).last();
+  await expect(sent.locator('ol ol li', { hasText: 'sub two' })).toBeVisible();
+  const styles = await sent.evaluate((el) => [...el.querySelectorAll('ol')].map((ol) => getComputedStyle(ol).listStyleType));
+  expect(styles).toEqual(['decimal', 'lower-alpha', 'lower-roman']);
+
+  const html = await sent.evaluate((el) => el.innerHTML);
+  await box.evaluate((el: HTMLTextAreaElement, copied: string) => {
+    const data = new DataTransfer();
+    data.setData('text/html', copied);
+    data.setData('text/plain', 'first\nsub one\nsub two\ndeep\nsecond!');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, html);
+  await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
 });

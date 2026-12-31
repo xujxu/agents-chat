@@ -249,6 +249,9 @@ export default function SharedChatPage() {
         }
         .shareMarkdown :global(pre code) { background: transparent; border: 0; padding: 0; }
         .shareMarkdown :global(ul), .shareMarkdown :global(ol) { margin: 0.5em 0 0.75em 1.25em; }
+        .shareMarkdown :global(ol ol) { list-style-type: lower-alpha; }
+        .shareMarkdown :global(ol ol ol) { list-style-type: lower-roman; }
+        .shareMarkdown :global(ol ol ol ol) { list-style-type: decimal; }
         .shareMarkdown :global(blockquote) { margin: 0.75em 0; padding: 0.1em 0 0.1em 0.9em; border-left: 3px solid #45d7ff; color: #9fb4d9; }
         .shareMarkdown :global(a) { color: #45d7ff; text-decoration: underline; }
         .shareMarkdown :global(table) { width: 100%; border-collapse: collapse; margin: 0.75em 0; font-size: 0.95em; }

@@ -5,7 +5,8 @@ import type { Agent } from '../../agents/agentTypes';
 import type { ChatAttachment } from '../attachmentTypes';
 import type { SlashCommand } from '../slashCommandTypes';
 import { ATTACHMENT_ACCEPT } from '../attachmentHelpers';
-import { handleComposerBulletInput, handleComposerListEnter } from '../composerListHelpers';
+import { handleComposerListEnter, handleComposerListInput, handleComposerListTab } from '../composerListHelpers';
+import { handleComposerListPaste } from '../composerListPaste';
 import { AttachmentList } from './AttachmentList';
 import { SlashCommandPalette } from './SlashCommandPalette';
 import { FollowupQueueTray } from './FollowupQueueTray';
@@ -150,17 +151,20 @@ export function ChatComposer({
                 ref={composerRef}
                 className="composerTextarea"
                 defaultValue={input}
-                onPaste={onPaste}
+                onPaste={(event) => {
+                  onPaste(event);
+                  handleComposerListPaste(event);
+                }}
                 onKeyDown={(event) => {
-                  // Open @mention / slash palettes own Enter; otherwise Enter inside a list continues it.
-                  if (mentionAgents.length === 0 && slashCommands.length === 0 && handleComposerListEnter(event)) return;
+                  // Open @mention / slash palettes own Enter and Tab; otherwise Enter inside a list continues it and Tab nests the item.
+                  if (mentionAgents.length === 0 && slashCommands.length === 0 && (handleComposerListEnter(event) || handleComposerListTab(event))) return;
                   onKeyDown(event);
                 }}
                 placeholder={placeholder}
                 rows={1}
                 spellCheck={false}
                 onInput={(event) => {
-                  handleComposerBulletInput(event.currentTarget, event.nativeEvent as InputEvent);
+                  handleComposerListInput(event.currentTarget, event.nativeEvent as InputEvent);
                   onInput();
                 }}
               />
