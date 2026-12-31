@@ -327,6 +327,75 @@ test('composer lists: wrapped lines of a long list item start under its text, an
   await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toBe('');
 });
 
+/** Where the first list item's text starts on its first line and on its first wrapped line, laid out as the textarea does. */
+function measureWrappedItem(el: HTMLTextAreaElement, word: string) {
+  const style = getComputedStyle(el);
+  const mirror = document.createElement('div');
+  for (const prop of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'lineHeight', 'textIndent', 'tabSize', 'whiteSpace', 'wordBreak', 'overflowWrap', 'paddingLeft', 'paddingRight'] as const) mirror.style[prop] = style[prop];
+  Object.assign(mirror.style, { position: 'absolute', left: '0', top: '0', visibility: 'hidden', boxSizing: 'border-box', width: `${el.clientWidth}px` });
+  mirror.textContent = el.value;
+  document.body.append(mirror);
+  const node = mirror.firstChild!;
+  const rect = (index: number) => { const range = document.createRange(); range.setStart(node, index); range.setEnd(node, index + 1); const rects = [...range.getClientRects()].filter(box => box.width > 0); return rects[rects.length - 1]; };
+  const lineLeft = mirror.getBoundingClientRect().left + parseFloat(style.paddingLeft);
+  const textStart = el.value.indexOf(word);
+  const firstTop = rect(textStart).top;
+  let wrapped = -1;
+  for (let index = textStart; index < el.value.length && el.value[index] !== '\n'; index++) if (el.value[index] !== ' ' && rect(index).top > firstTop + 2) { wrapped = index; break; }
+  const room = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const result = { textLeft: rect(textStart).left - lineLeft, wrappedLeft: wrapped < 0 ? -1 : rect(wrapped).left - lineLeft, indent: parseFloat(el.style.textIndent), room };
+  mirror.remove();
+  return result;
+}
+
+async function pasteText(box: import('@playwright/test').Locator, text: string) {
+  await box.evaluate((el: HTMLTextAreaElement, value: string) => {
+    el.focus();
+    el.setRangeText(value, el.selectionStart, el.selectionEnd, 'end');
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  }, text);
+}
+
+test('composer lists: wrapped lines line up with the text after a tab-separated marker', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  const long = 'the eventstream check should be applied to this flow but not to the flow that starts from eventhouse or a mock source. '.repeat(3).trim();
+  for (const marker of ['-\t', '\t1.\t', ' -\t']) {
+    await box.fill('');
+    await box.click();
+    await pasteText(box, `${marker}${long}`);
+    await expect(box).toHaveValue(`${marker}${long}`);
+    await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
+    const layout = await box.evaluate(measureWrappedItem, 'the eventstream');
+    expect(layout.wrappedLeft, JSON.stringify({ marker, layout })).toBeGreaterThan(0);
+    expect(Math.abs(layout.indent - layout.textLeft), JSON.stringify({ marker, layout })).toBeLessThan(1.5);
+    expect(Math.abs(layout.wrappedLeft - layout.textLeft), JSON.stringify({ marker, layout })).toBeLessThan(1.5);
+  }
+});
+
+test('composer lists: a deeply indented list leaves most of the width for wrapped text, also after the composer narrows', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  const paragraph = 'This paragraph explains why the eventstream flow needs the check and should stay readable. '.repeat(4).trim();
+  await pasteText(box, `${'\t'.repeat(12)}- deep item\n${paragraph}`);
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
+  const wide = await box.evaluate(measureWrappedItem, 'This paragraph');
+  expect(wide.indent).toBeLessThanOrEqual(wide.room * 0.4 + 0.5);
+  expect(Math.abs(wide.wrappedLeft - wide.indent)).toBeLessThan(1.5);
+
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: Math.round(viewport.width * 0.6), height: viewport.height });
+  await expect.poll(async () => {
+    const narrow = await box.evaluate(measureWrappedItem, 'This paragraph');
+    return narrow.room < wide.room && Math.abs(narrow.indent - narrow.room * 0.4) < 0.5;
+  }).toBe(true);
+  const scroll = await box.evaluate((el: HTMLTextAreaElement) => el.scrollWidth - el.clientWidth);
+  expect(scroll).toBeLessThanOrEqual(1);
+});
+
 test('composer attachments: an attached image can be previewed before it is sent, by click, tap or keyboard', async ({ page }) => {
   await installMobileChatFixture(page);
   await loginMobileFixture(page);

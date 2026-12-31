@@ -270,7 +270,28 @@ export function listHangingPrefix(value: string): string {
   return prefix;
 }
 
-const hangingIndents = new WeakMap<HTMLTextAreaElement, { prefix: string; font: string; indent: string }>();
+/**
+ * Width of a list prefix as the browser lays it out: a tab moves to the next tab stop,
+ * or the one after it when the next stop is less than half a space away.
+ */
+export function listPrefixWidth(prefix: string, measure: (text: string) => number, tabWidth: number): number {
+  const space = measure(' ');
+  let x = 0;
+  prefix.split('\t').forEach((segment, index) => {
+    if (index > 0 && tabWidth > 0) {
+      let next = (Math.floor(x / tabWidth) + 1) * tabWidth;
+      if (next - x < space / 2) next += tabWidth;
+      x = next;
+    }
+    if (segment) x += measure(segment);
+  });
+  return x;
+}
+
+/** Wrapped lines keep at least this share of the textarea, however deeply the list is indented. */
+const MAX_HANGING_INDENT_SHARE = 0.4;
+
+const hangingIndents = new WeakMap<HTMLTextAreaElement, { prefix: string; font: string; room: number; indent: string }>();
 let measureContext: CanvasRenderingContext2D | null = null;
 
 /** Indents the wrapped lines of the composer so a long list item's text stays to the right of its marker. */
@@ -279,20 +300,24 @@ export function applyListHangingIndent(el: HTMLTextAreaElement) {
   const cached = hangingIndents.get(el);
   if (!prefix) {
     if (cached?.indent) el.style.textIndent = '';
-    hangingIndents.set(el, { prefix, font: '', indent: '' });
+    hangingIndents.set(el, { prefix, font: '', room: 0, indent: '' });
     return;
   }
   const style = getComputedStyle(el);
   const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  if (cached && cached.prefix === prefix && cached.font === font) return;
+  const room = el.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+  if (cached && cached.prefix === prefix && cached.font === font && cached.room === room) return;
   measureContext ??= document.createElement('canvas').getContext('2d');
   if (!measureContext) return;
-  measureContext.font = font;
-  const tabWidth = measureContext.measureText(' ').width * (Number(style.tabSize) || 8);
-  const width = measureContext.measureText(prefix.replace(/\t/g, '')).width + (prefix.match(/\t/g)?.length ?? 0) * tabWidth;
+  const context = measureContext;
+  context.font = font;
+  const measure = (text: string) => context.measureText(text).width;
+  const tabSize = style.tabSize.endsWith('px') ? parseFloat(style.tabSize) : measure(' ') * (Number(style.tabSize) || 8);
+  let width = listPrefixWidth(prefix, measure, tabSize);
+  if (room > 0) width = Math.min(width, room * MAX_HANGING_INDENT_SHARE);
   const indent = `${Math.round(width * 100) / 100}px hanging each-line`;
-  el.style.textIndent = indent;
-  hangingIndents.set(el, { prefix, font, indent });
+  if (el.style.textIndent !== indent) el.style.textIndent = indent;
+  hangingIndents.set(el, { prefix, font, room, indent });
 }
 
 /** Enter on a list line: the edit that starts the next item or ends the list, or null for a normal Enter. */

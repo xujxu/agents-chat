@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listHangingPrefix, listIndent, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listHangingPrefix, listIndent, listPrefixWidth, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -346,4 +346,13 @@ test('letters under a bullet in a numbered item, and indented letters after the 
   assert.equal(toMarkdownLists(notes), notes.trimEnd());
   assert.equal(listHangingPrefix(notes), '');
   assert.ok(performance.now() - started < 1000, 'checking each line should not walk every line above it again');
+});
+
+test('listPrefixWidth advances tabs to the next tab stop, skipping one closer than half a space', () => {
+  const measure = text => text === ' ' ? 10 : text.length * 9.5;
+  assert.equal(listPrefixWidth('-\t', measure, 80), 80);
+  assert.equal(listPrefixWidth('\t1.\t', measure, 80), 160);
+  assert.equal(listPrefixWidth('    1. ', measure, 80), 66.5);
+  assert.equal(listPrefixWidth('12345678\t', measure, 80), 160);
+  assert.equal(listPrefixWidth('1234567\t', measure, 80), 80);
 });
