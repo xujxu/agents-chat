@@ -141,18 +141,29 @@ function leadOf(line: string) {
   return /^[ \t]*/.exec(line)![0].length;
 }
 
+const numberedListMemo = new WeakMap<string[], Map<number, boolean>>();
+
 /** True if the item on `row` is nested in a numbered item: only there is a letter or roman numeral a list marker. */
 function inNumberedList(lines: string[], row: number): boolean {
+  let memo = numberedListMemo.get(lines);
+  if (!memo) numberedListMemo.set(lines, memo = new Map());
+  const known = memo.get(row);
+  if (known !== undefined) return known;
+  let result = false;
   let lead = leadOf(lines[row]);
   for (let above = row - 1; above >= 0 && lines[above].trim() && lead > 0; above--) {
     const aboveLead = leadOf(lines[above]);
+    // From a line at the same indent the search goes on exactly as it does for that line, so reuse its answer.
+    const same = aboveLead === lead ? memo.get(above) : undefined;
+    if (same !== undefined) { result = same; break; }
     if (aboveLead >= lead) continue;
     const numbered = NUMBERED_ITEM.exec(lines[above]);
-    if (numbered) return /^\d/.test(numbered[2]) || inNumberedList(lines, above);
-    if (!BULLET_ITEM.test(lines[above])) return false; // text: the list ended above it
+    if (numbered) { result = /^\d/.test(numbered[2]) || inNumberedList(lines, above); break; }
+    if (!BULLET_ITEM.test(lines[above])) break; // text: the list ended above it
     lead = aboveLead;
   }
-  return false;
+  memo.set(row, result);
+  return result;
 }
 
 /** True if `line` (on `row`) starts with a letter or roman numeral marker that is only text there. */
@@ -239,6 +250,74 @@ export function withRenumbering(value: string, edit: ComposerEdit): ComposerEdit
 
 function isListLine(line: string) {
   return LIST_ITEM.test(line);
+}
+
+/**
+ * The indent and marker ("    1. ") of the first least-indented list item, or "" if there is no list.
+ * A textarea can only give every wrapped line the same indent, so wrapped lines line up with this item's text.
+ */
+export function listHangingPrefix(value: string): string {
+  if (!/(?:^|\n)[ \t]*(?:•|[-*][ \t]|[a-z\d]{1,9}[.)][ \t])/.test(value)) return '';
+  const lines = value.split('\n');
+  const code = codeLines(lines);
+  let prefix = '';
+  let lead = Infinity;
+  lines.forEach((line, row) => {
+    if (code[row] || !isListLine(line) || leadOf(line) >= lead || isTextLetter(lines, row)) return;
+    lead = leadOf(line);
+    prefix = line.slice(0, contentColumn(line));
+  });
+  return prefix;
+}
+
+/**
+ * Width of a list prefix as the browser lays it out: a tab moves to the next tab stop,
+ * or the one after it when the next stop is less than half a space away.
+ */
+export function listPrefixWidth(prefix: string, measure: (text: string) => number, tabWidth: number): number {
+  const space = measure(' ');
+  let x = 0;
+  prefix.split('\t').forEach((segment, index) => {
+    if (index > 0 && tabWidth > 0) {
+      let next = (Math.floor(x / tabWidth) + 1) * tabWidth;
+      if (next - x < space / 2) next += tabWidth;
+      x = next;
+    }
+    if (segment) x += measure(segment);
+  });
+  return x;
+}
+
+/** Wrapped lines keep at least this share of the textarea, however deeply the list is indented. */
+const MAX_HANGING_INDENT_SHARE = 0.4;
+
+const hangingIndents = new WeakMap<HTMLTextAreaElement, { prefix: string; font: string; room: number; indent: string }>();
+let measureContext: CanvasRenderingContext2D | null = null;
+
+/** Indents the wrapped lines of the composer so a long list item's text stays to the right of its marker. */
+export function applyListHangingIndent(el: HTMLTextAreaElement) {
+  const prefix = listHangingPrefix(el.value);
+  const cached = hangingIndents.get(el);
+  if (!prefix) {
+    if (cached?.indent) el.style.textIndent = '';
+    hangingIndents.set(el, { prefix, font: '', room: 0, indent: '' });
+    return;
+  }
+  const style = getComputedStyle(el);
+  const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const room = el.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+  if (cached && cached.prefix === prefix && cached.font === font && cached.room === room) return;
+  measureContext ??= document.createElement('canvas').getContext('2d');
+  if (!measureContext) return;
+  const context = measureContext;
+  context.font = font;
+  const measure = (text: string) => context.measureText(text).width;
+  const tabSize = style.tabSize.endsWith('px') ? parseFloat(style.tabSize) : measure(' ') * (Number(style.tabSize) || 8);
+  let width = listPrefixWidth(prefix, measure, tabSize);
+  if (room > 0) width = Math.min(width, room * MAX_HANGING_INDENT_SHARE);
+  const indent = `${Math.round(width * 100) / 100}px hanging each-line`;
+  if (el.style.textIndent !== indent) el.style.textIndent = indent;
+  hangingIndents.set(el, { prefix, font, room, indent });
 }
 
 /** Enter on a list line: the edit that starts the next item or ends the list, or null for a normal Enter. */

@@ -4,7 +4,7 @@ import { startTransition, useCallback, useEffect, useRef, useState } from 'react
 import type { ClipboardEvent, DragEvent } from 'react';
 import type { ChatAttachment } from '../../composer/attachmentTypes';
 import { filesToAttachments } from '../../composer/attachmentHelpers';
-import { toMarkdownLists } from '../../composer/composerListHelpers';
+import { applyListHangingIndent, toMarkdownLists } from '../../composer/composerListHelpers';
 import { STORAGE_CHAT_INPUT } from './sessionPersistence';
 
 const TYPING_IDLE_MS = 1000;
@@ -115,6 +115,7 @@ export function useComposerState() {
     const width = el.getBoundingClientRect().width;
     // A hidden composer has no width; measuring then would wrap every character to max height.
     if (!width && el.value) return;
+    applyListHangingIndent(el);
     const contentHeight = width ? measureTextareaContentHeight(el, width) : COMPOSER_MIN_HEIGHT;
     const next = `${Math.min(Math.max(contentHeight, COMPOSER_MIN_HEIGHT), COMPOSER_MAX_HEIGHT)}px`;
     const overflowY = contentHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden';

@@ -280,3 +280,170 @@ test('composer lists: nested numbered items show letters, are sent as numbers, a
   }, html);
   await expect(box).toHaveValue('    1. first\n       a. sub one\n       b. sub two\n          i. deep\n    2. second!');
 });
+
+test('composer lists: wrapped lines of a long list item start under its text, and the indent goes away when the list is sent', async ({ page }) => {
+  const fixture = await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  await box.pressSequentially('1. ');
+  const item = 'when the flow starts from eventstream, this check should be applied, but not for the flow that starts from eventhouse or a mock source. '.repeat(3).trim();
+  await box.evaluate((el: HTMLTextAreaElement, text: string) => {
+    el.setRangeText(text, el.selectionStart, el.selectionEnd, 'end');
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  }, item);
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/^\d+(\.\d+)?px hanging each-line$/);
+
+  // Lay the text out as the textarea does and compare where the item's text and its wrapped lines start.
+  const layout = await box.evaluate((el: HTMLTextAreaElement) => {
+    const style = getComputedStyle(el);
+    const mirror = document.createElement('div');
+    for (const prop of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'lineHeight', 'textIndent', 'tabSize', 'whiteSpace', 'wordBreak', 'overflowWrap', 'paddingLeft', 'paddingRight'] as const) mirror.style[prop] = style[prop];
+    Object.assign(mirror.style, { position: 'absolute', left: '0', top: '0', visibility: 'hidden', boxSizing: 'border-box', width: `${el.clientWidth}px` });
+    mirror.textContent = el.value;
+    document.body.append(mirror);
+    const node = mirror.firstChild!;
+    const rect = (index: number) => { const range = document.createRange(); range.setStart(node, index); range.setEnd(node, index + 1); const rects = [...range.getClientRects()].filter(box => box.width > 0); return rects[rects.length - 1]; };
+    const lineLeft = mirror.getBoundingClientRect().left + parseFloat(style.paddingLeft);
+    const textStart = el.value.indexOf('when');
+    const firstTop = rect(textStart).top;
+    let wrapped = -1;
+    for (let index = textStart; index < el.value.length; index++) if (el.value[index] !== ' ' && rect(index).top > firstTop + 2) { wrapped = index; break; }
+    const result = { textLeft: rect(textStart).left - lineLeft, wrappedLeft: wrapped < 0 ? -1 : rect(wrapped).left - lineLeft, indent: parseFloat(el.style.textIndent), fits: el.scrollHeight <= el.clientHeight + 1 };
+    mirror.remove();
+    return result;
+  });
+  expect(layout.wrappedLeft).toBeGreaterThan(0);
+  expect(Math.abs(layout.wrappedLeft - layout.textLeft)).toBeLessThan(1.5);
+  expect(Math.abs(layout.indent - layout.textLeft)).toBeLessThan(1.5);
+  expect(layout.fits).toBe(true);
+
+  await box.press('Enter');
+  await box.press('Enter');
+  await expect(box).toHaveValue(`    1. ${item}\n\n`);
+  await box.press('Enter');
+  await expect.poll(() => fixture.acpRequests.find(request => request.action === 'send')?.text).toBe(`1. ${item}`);
+  await expect(box).toHaveValue('');
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toBe('');
+});
+
+/** Where the first list item's text starts on its first line and on its first wrapped line, laid out as the textarea does. */
+function measureWrappedItem(el: HTMLTextAreaElement, word: string) {
+  const style = getComputedStyle(el);
+  const mirror = document.createElement('div');
+  for (const prop of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'lineHeight', 'textIndent', 'tabSize', 'whiteSpace', 'wordBreak', 'overflowWrap', 'paddingLeft', 'paddingRight'] as const) mirror.style[prop] = style[prop];
+  Object.assign(mirror.style, { position: 'absolute', left: '0', top: '0', visibility: 'hidden', boxSizing: 'border-box', width: `${el.clientWidth}px` });
+  mirror.textContent = el.value;
+  document.body.append(mirror);
+  const node = mirror.firstChild!;
+  const rect = (index: number) => { const range = document.createRange(); range.setStart(node, index); range.setEnd(node, index + 1); const rects = [...range.getClientRects()].filter(box => box.width > 0); return rects[rects.length - 1]; };
+  const lineLeft = mirror.getBoundingClientRect().left + parseFloat(style.paddingLeft);
+  const textStart = el.value.indexOf(word);
+  const firstTop = rect(textStart).top;
+  let wrapped = -1;
+  for (let index = textStart; index < el.value.length && el.value[index] !== '\n'; index++) if (el.value[index] !== ' ' && rect(index).top > firstTop + 2) { wrapped = index; break; }
+  const room = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const result = { textLeft: rect(textStart).left - lineLeft, wrappedLeft: wrapped < 0 ? -1 : rect(wrapped).left - lineLeft, indent: parseFloat(el.style.textIndent), room };
+  mirror.remove();
+  return result;
+}
+
+async function pasteText(box: import('@playwright/test').Locator, text: string) {
+  await box.evaluate((el: HTMLTextAreaElement, value: string) => {
+    el.focus();
+    el.setRangeText(value, el.selectionStart, el.selectionEnd, 'end');
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  }, text);
+}
+
+test('composer lists: wrapped lines line up with the text after a tab-separated marker', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  const long = 'the eventstream check should be applied to this flow but not to the flow that starts from eventhouse or a mock source. '.repeat(3).trim();
+  for (const marker of ['-\t', '\t1.\t', ' -\t']) {
+    await box.fill('');
+    await box.click();
+    await pasteText(box, `${marker}${long}`);
+    await expect(box).toHaveValue(`${marker}${long}`);
+    await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
+    const layout = await box.evaluate(measureWrappedItem, 'the eventstream');
+    expect(layout.wrappedLeft, JSON.stringify({ marker, layout })).toBeGreaterThan(0);
+    expect(Math.abs(layout.indent - layout.textLeft), JSON.stringify({ marker, layout })).toBeLessThan(1.5);
+    expect(Math.abs(layout.wrappedLeft - layout.textLeft), JSON.stringify({ marker, layout })).toBeLessThan(1.5);
+  }
+});
+
+test('composer lists: a deeply indented list leaves most of the width for wrapped text, also after the composer narrows', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  await box.click();
+  const paragraph = 'This paragraph explains why the eventstream flow needs the check and should stay readable. '.repeat(4).trim();
+  await pasteText(box, `${'\t'.repeat(12)}- deep item\n${paragraph}`);
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
+  const wide = await box.evaluate(measureWrappedItem, 'This paragraph');
+  expect(wide.indent).toBeLessThanOrEqual(wide.room * 0.4 + 0.5);
+  expect(Math.abs(wide.wrappedLeft - wide.indent)).toBeLessThan(1.5);
+
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: Math.round(viewport.width * 0.6), height: viewport.height });
+  await expect.poll(async () => {
+    const narrow = await box.evaluate(measureWrappedItem, 'This paragraph');
+    return narrow.room < wide.room && Math.abs(narrow.indent - narrow.room * 0.4) < 0.5;
+  }).toBe(true);
+  const scroll = await box.evaluate((el: HTMLTextAreaElement) => el.scrollWidth - el.clientWidth);
+  expect(scroll).toBeLessThanOrEqual(1);
+});
+
+test('composer attachments: an attached image can be previewed before it is sent, by click, tap or keyboard', async ({ page }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
+  const longName = 'a-very-long-screenshot-name-from-the-eventstream-canvas-with-the-details-pane-open.png';
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: 'diagram.png', mimeType: 'image/png', buffer: png },
+    { name: longName, mimeType: 'image/png', buffer: png },
+    { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') },
+  ]);
+  const lightbox = page.locator('.lightboxImg');
+  const preview = page.getByRole('button', { name: 'Preview diagram.png' });
+  await expect(preview).toBeVisible();
+  await preview.click();
+  await expect(lightbox).toHaveAttribute('src', /^data:image\/png/);
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(lightbox).toHaveCount(0);
+
+  // The chip's edge, outside the thumbnail and name, opens the preview too: it is the easiest spot to tap on a phone.
+  const chip = page.locator('.attachmentChip', { hasText: 'diagram.png' });
+  const chipBox = (await chip.boundingBox())!;
+  const buttonBox = (await preview.boundingBox())!;
+  expect(buttonBox.y).toBeLessThanOrEqual(chipBox.y + 1.5);
+  expect(buttonBox.y + buttonBox.height).toBeGreaterThanOrEqual(chipBox.y + chipBox.height - 1.5);
+  for (const [x, y] of [[chipBox.x + 4, chipBox.y + chipBox.height / 2], [buttonBox.x + buttonBox.width / 2, chipBox.y + 2]]) {
+    await page.mouse.click(x, y);
+    await expect(lightbox).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(lightbox).toHaveCount(0);
+  }
+
+  await preview.focus();
+  await page.keyboard.press('Enter');
+  await expect(lightbox).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(lightbox).toHaveCount(0);
+
+  // A long name is cut short inside its chip, and its remove button stays visible.
+  const longChip = page.locator('.attachmentChip', { hasText: longName });
+  const tray = (await page.locator('.attachmentTray').boundingBox())!;
+  const longBox = (await longChip.boundingBox())!;
+  expect(longBox.x + longBox.width).toBeLessThanOrEqual(tray.x + tray.width + 1);
+  await expect(page.getByRole('button', { name: `Remove ${longName}` })).toBeInViewport();
+
+  // Files other than images have nothing to preview; removing an image does not open it.
+  await expect(page.getByRole('button', { name: 'Preview notes.txt' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Remove diagram.png' }).click();
+  await expect(chip).toHaveCount(0);
+  await expect(lightbox).toHaveCount(0);
+  await expect(page.locator('.attachmentChip')).toHaveCount(2);
+});

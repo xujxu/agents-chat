@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listIndent, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
+import { bulletAutoFormat, formatOrdinal, handleComposerListEnter, handleComposerListInput, listEnter, listHangingPrefix, listIndent, listPrefixWidth, parseOrdinal, renumberLists, toMarkdownLists } from '../app/features/composer/composerListHelpers.ts';
 import { htmlHasList, htmlToComposerText } from '../app/features/composer/composerListPaste.ts';
 
 function enter(value, selStart = value.length, selEnd = selStart) {
@@ -316,4 +316,43 @@ test('an indented letter outside a numbered list is text: not dropped on send, a
   assert.equal(enter('Note:\n    a.'), null);
   assert.equal(enter('Note:\n    a. first'), null);
   assert.equal(enter('    1. x\n       • y\n         a.'), '    1. x\n       • y\n         a. |', 'a letter under a bullet in a numbered list is an item');
+});
+
+test('wrapped lines line up with the text of the least-indented list item', () => {
+  assert.equal(listHangingPrefix('Plain text that has no list'), '');
+  assert.equal(listHangingPrefix('Feedback:\n    1. first\n       a. nested\n    2. second'), '    1. ');
+  assert.equal(listHangingPrefix('Plan:\n        • deep\n    • top'), '    • ');
+  assert.equal(listHangingPrefix('Note:\n    a. not a list'), '');
+  assert.equal(listHangingPrefix('```\n- code\n```\ntext'), '');
+});
+
+test('wrapped-line indent: an unindented list and a bullet list use their own marker width', () => {
+  assert.equal(listHangingPrefix('1. one\n   a. sub'), '1. ');
+  assert.equal(listHangingPrefix('- a\n- b'), '- ');
+  assert.equal(listHangingPrefix('Plan:\n    •no space yet'), '    •');
+});
+
+test('letters under a bullet in a numbered item, and indented letters after the list ends, are told apart in long texts', () => {
+  assert.equal(
+    toMarkdownLists('1. top\n   • bullet\n      a. deep\n      b. deeper\n   a. back'),
+    '1. top\n   - bullet\n      1. deep\n      2. deeper\n   1. back',
+  );
+  assert.equal(
+    toMarkdownLists('    1. top\n       a. x\n       b. y\n\nNote:\n       a. text\n       b. text'),
+    '1. top\n   1. x\n   2. y\n\nNote:\n       a. text\n       b. text',
+  );
+  const notes = 'Note:\n' + '    a. text\n'.repeat(8000);
+  const started = performance.now();
+  assert.equal(toMarkdownLists(notes), notes.trimEnd());
+  assert.equal(listHangingPrefix(notes), '');
+  assert.ok(performance.now() - started < 1000, 'checking each line should not walk every line above it again');
+});
+
+test('listPrefixWidth advances tabs to the next tab stop, skipping one closer than half a space', () => {
+  const measure = text => text === ' ' ? 10 : text.length * 9.5;
+  assert.equal(listPrefixWidth('-\t', measure, 80), 80);
+  assert.equal(listPrefixWidth('\t1.\t', measure, 80), 160);
+  assert.equal(listPrefixWidth('    1. ', measure, 80), 66.5);
+  assert.equal(listPrefixWidth('12345678\t', measure, 80), 160);
+  assert.equal(listPrefixWidth('1234567\t', measure, 80), 80);
 });
