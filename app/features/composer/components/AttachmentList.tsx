@@ -1,5 +1,7 @@
 'use client';
 
+import { useEffect, useState, type FocusEvent, type PointerEvent } from 'react';
+import { createPortal } from 'react-dom';
 import type { ChatAttachment } from '../attachmentTypes';
 import { getAttachmentIconLabel, getAttachmentTypeLabel, formatBytes } from '../attachmentHelpers';
 
@@ -10,13 +12,64 @@ interface AttachmentListProps {
   onPreview?: (dataUrl: string) => void;
 }
 
+interface HoverPreview {
+  attachment: ChatAttachment;
+  left: number;
+  bottom: number;
+  maxWidth: number;
+  maxHeight: number;
+  /** The themed page, so the preview gets the theme's colors. */
+  host: Element;
+}
+
+/** Margin kept between the hover preview and the chip or the window edge. */
+const HOVER_PREVIEW_GAP = 8;
+
 export function AttachmentList({
   attachments,
   mode = 'message',
   onRemove,
   onPreview,
 }: AttachmentListProps) {
+  const [hoverPreview, setHoverPreview] = useState<HoverPreview | null>(null);
+
+  useEffect(() => {
+    if (!hoverPreview) return;
+    const hide = () => setHoverPreview(null);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    return () => {
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+    };
+  }, [hoverPreview]);
+
+  useEffect(() => {
+    if (hoverPreview && !attachments?.some(attachment => attachment.id === hoverPreview.attachment.id)) setHoverPreview(null);
+  }, [attachments, hoverPreview]);
+
   if (!attachments?.length) return null;
+
+  // The chip and the composer clip their overflow, so the larger preview is shown above the chip in a portal.
+  const showHoverPreview = (attachment: ChatAttachment, button: HTMLElement) => {
+    const rect = (button.closest('.attachmentChip') ?? button).getBoundingClientRect();
+    const left = Math.max(HOVER_PREVIEW_GAP, rect.left);
+    setHoverPreview({
+      attachment,
+      left,
+      maxWidth: window.innerWidth - left - HOVER_PREVIEW_GAP,
+      bottom: window.innerHeight - rect.top + HOVER_PREVIEW_GAP,
+      maxHeight: rect.top - 2 * HOVER_PREVIEW_GAP,
+      host: button.closest('.page') ?? document.body,
+    });
+  };
+  const onPointerEnter = (attachment: ChatAttachment) => (event: PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === 'mouse') showHoverPreview(attachment, event.currentTarget);
+  };
+  const onFocus = (attachment: ChatAttachment) => (event: FocusEvent<HTMLButtonElement>) => {
+    if (event.currentTarget.matches(':focus-visible')) showHoverPreview(attachment, event.currentTarget);
+  };
+  const hideHoverPreview = () => setHoverPreview(null);
 
   return (
     <div className={mode === 'composer' ? 'attachmentTray' : 'messageAttachments'}>
@@ -24,14 +77,19 @@ export function AttachmentList({
         <div
           key={attachment.id}
           className={mode === 'composer' ? 'attachmentChip' : 'messageAttachment'}
-          title={mode === 'composer' ? `${attachment.name} · ${getAttachmentTypeLabel(attachment)} · ${formatBytes(attachment.size)}` : undefined}
+          title={mode === 'composer' && attachment.kind !== 'image' ? `${attachment.name} · ${getAttachmentTypeLabel(attachment)} · ${formatBytes(attachment.size)}` : undefined}
         >
           {attachment.kind === 'image' && mode === 'composer' ? (
             <button
               type="button"
               className="attachmentPreviewButton"
               aria-label={`Preview ${attachment.name}`}
-              onClick={() => onPreview?.(attachment.dataUrl)}
+              onClick={() => { hideHoverPreview(); onPreview?.(attachment.dataUrl); }}
+              onPointerEnter={onPointerEnter(attachment)}
+              onPointerLeave={hideHoverPreview}
+              onFocus={onFocus(attachment)}
+              onBlur={hideHoverPreview}
+              onKeyDown={(event) => { if (event.key === 'Escape') hideHoverPreview(); }}
             >
               <img src={attachment.dataUrl} alt="" className="attachmentThumb" />
               <span className="attachmentMeta">
@@ -82,6 +140,19 @@ export function AttachmentList({
           ) : null}
         </div>
       ))}
+      {hoverPreview && hoverPreview.maxHeight > 48 ? createPortal(
+        <div
+          className="attachmentHoverPreview"
+          role="tooltip"
+          style={{ left: hoverPreview.left, bottom: hoverPreview.bottom, maxWidth: Math.min(560, hoverPreview.maxWidth), maxHeight: hoverPreview.maxHeight }}
+        >
+          <img src={hoverPreview.attachment.dataUrl} alt={hoverPreview.attachment.name} className="attachmentHoverPreviewImage" />
+          <span className="attachmentHoverPreviewCaption">
+            {hoverPreview.attachment.name} · {getAttachmentTypeLabel(hoverPreview.attachment)} · {formatBytes(hoverPreview.attachment.size)}
+          </span>
+        </div>,
+        hoverPreview.host,
+      ) : null}
     </div>
   );
 }
