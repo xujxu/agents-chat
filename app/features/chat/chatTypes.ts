@@ -62,7 +62,15 @@ export type ChatMessage = {
   type: 'user' | 'agent' | 'system';
   content: string;
   agentId?: string;
+  /** When the message was created; for agent replies, when the reply started. Also the sort key. */
   ts: number;
+  /**
+   * When an agent reply finished, as confirmed by the server. Missing on replies that are still running,
+   * that ended without the server confirming it (timed out, stopped, interrupted) or were saved before this existed.
+   */
+  completedAt?: number;
+  /** How long the reply ran, measured on the server so browser clock skew does not distort it. */
+  durationMs?: number;
   pending?: boolean;
   round?: number;
   relation?: string;

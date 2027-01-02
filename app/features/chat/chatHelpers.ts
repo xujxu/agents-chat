@@ -63,6 +63,40 @@ export function formatMessageDateTitle(ts: number) {
   }).format(new Date(ts));
 }
 
+/** "45 min", "2 h 15 min", "3 h"; empty under a minute, where the finish time alone says enough. */
+export function formatReplyDuration(ms: number) {
+  const minutes = Math.floor(ms / 60_000);
+  if (!Number.isFinite(ms) || minutes < 1) return '';
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return `${minutes} min`;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+/**
+ * Header time for a message. A finished agent reply shows when it finished (and how long it took),
+ * so a reply that ran for hours says when it was produced; a running reply shows when it started.
+ * The duration is the server's own measurement, never `completedAt - ts`: `ts` comes from the
+ * browser's clock and `completedAt` from the server's, so their difference would include the skew.
+ */
+export function getMessageTimeDisplay(message: Pick<ChatMessage, 'type' | 'ts' | 'completedAt' | 'durationMs' | 'pending'>, now: number = Date.now()) {
+  const started = formatMessageDateTitle(message.ts);
+  if (message.type !== 'agent') return { text: formatMessageTime(message.ts, now), title: started };
+  if (message.pending) return { text: `Started ${formatMessageTime(message.ts, now)}`, title: `Started ${started}` };
+  if (!message.completedAt) return { text: formatMessageTime(message.ts, now), title: started };
+  const measured = typeof message.durationMs === 'number' && message.durationMs >= 0;
+  const took = measured ? formatReplyDuration(message.durationMs!) : '';
+  return {
+    text: `Finished ${formatMessageTime(message.completedAt, now)}${took ? ` · took ${took}` : ''}`,
+    // With a measured duration the start is shown on the server's clock too, so the three times agree.
+    title: [
+      `Started ${measured ? formatMessageDateTitle(message.completedAt - message.durationMs!) : started}`,
+      `Finished ${formatMessageDateTitle(message.completedAt)}`,
+      ...(took ? [`Took ${took}`] : []),
+    ].join('\n'),
+  };
+}
+
 export function getMentionedAgentIds(text: string, agents: Agent[]) {
   const matches = [...text.matchAll(/@(\S+)/g)];
   const seen = new Set<string>();
