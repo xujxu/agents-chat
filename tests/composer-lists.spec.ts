@@ -440,6 +440,14 @@ test('composer lists: items typed after Enter stay at the list indent, whether t
   await box.fill('');
   await pasteText(box, `    1. ${long}`);
   await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
+
+  // Enter adds a second line; deleting it back to one item restores the indent.
+  await box.press('Enter');
+  await expect(box).toHaveValue(`    1. ${long}\n    2. `);
+  expect(await box.evaluate(shiftAfterEnter)).toBeLessThan(1);
+  for (let i = 0; i < 12 && (await box.inputValue()).includes('\n'); i += 1) await box.press('Backspace');
+  await expect(box).toHaveValue(`    1. ${long}`);
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
 });
 
 test('composer attachments: an attached image can be previewed before it is sent, by click, tap or keyboard', async ({ page }) => {
