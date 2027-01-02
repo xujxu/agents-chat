@@ -32,6 +32,7 @@ export type StoredMessage = {
   agentId?: string;
   ts: number;
   completedAt?: number;
+  durationMs?: number;
   round?: number;
   relation?: string;
   summary?: boolean;

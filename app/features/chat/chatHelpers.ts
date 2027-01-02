@@ -76,31 +76,25 @@ export function formatReplyDuration(ms: number) {
 /**
  * Header time for a message. A finished agent reply shows when it finished (and how long it took),
  * so a reply that ran for hours says when it was produced; a running reply shows when it started.
+ * The duration is the server's own measurement, never `completedAt - ts`: `ts` comes from the
+ * browser's clock and `completedAt` from the server's, so their difference would include the skew.
  */
-export function getMessageTimeDisplay(message: Pick<ChatMessage, 'type' | 'ts' | 'completedAt' | 'pending'>, now: number = Date.now()) {
+export function getMessageTimeDisplay(message: Pick<ChatMessage, 'type' | 'ts' | 'completedAt' | 'durationMs' | 'pending'>, now: number = Date.now()) {
   const started = formatMessageDateTitle(message.ts);
   if (message.type !== 'agent') return { text: formatMessageTime(message.ts, now), title: started };
   if (message.pending) return { text: `Started ${formatMessageTime(message.ts, now)}`, title: `Started ${started}` };
   if (!message.completedAt) return { text: formatMessageTime(message.ts, now), title: started };
-  const took = formatReplyDuration(message.completedAt - message.ts);
+  const measured = typeof message.durationMs === 'number' && message.durationMs >= 0;
+  const took = measured ? formatReplyDuration(message.durationMs!) : '';
   return {
     text: `Finished ${formatMessageTime(message.completedAt, now)}${took ? ` · took ${took}` : ''}`,
-    title: [`Started ${started}`, `Finished ${formatMessageDateTitle(message.completedAt)}`, ...(took ? [`Took ${took}`] : [])].join('\n'),
+    // With a measured duration the start is shown on the server's clock too, so the three times agree.
+    title: [
+      `Started ${measured ? formatMessageDateTitle(message.completedAt - message.durationMs!) : started}`,
+      `Finished ${formatMessageDateTitle(message.completedAt)}`,
+      ...(took ? [`Took ${took}`] : []),
+    ].join('\n'),
   };
-}
-
-/**
- * Applies `patch` to `message`, recording when an agent reply finishes. The server's own finish time
- * wins when the patch carries one (even `undefined`, for replies whose finish time is unknown), and a
- * reply cut off by a restart never gets one, since it did not finish at that moment.
- */
-export function applyMessagePatch(message: ChatMessage, patch: Partial<ChatMessage>, now: number = Date.now()): ChatMessage {
-  const next = { ...message, ...patch };
-  if (message.type === 'agent' && message.pending && patch.pending === false
-    && !('completedAt' in patch) && !message.completedAt && !next.cutOff) {
-    next.completedAt = now;
-  }
-  return next;
 }
 
 export function getMentionedAgentIds(text: string, agents: Agent[]) {

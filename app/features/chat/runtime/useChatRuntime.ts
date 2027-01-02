@@ -9,7 +9,7 @@ import { type FileCommentCallbacks, createAcpHandlers } from './chatAcpService';
 import { createOrchestrationHandlers } from './chatOrchestrationService';
 import { createPersistenceHandlers, type ChatSaveResult } from './chatPersistenceService';
 import { useChatOutbox } from './useChatOutbox';
-import { applyMessagePatch, getMentionedAgentIds, getDefaultAgentId, getExistingAgentId, parseAgents, normalizeChatHistory, replaceChatHistoryEntry, migrateFailedSendWarnings, lastSessionId, getIdleChatStatus } from '../chatHelpers';
+import { getMentionedAgentIds, getDefaultAgentId, getExistingAgentId, parseAgents, normalizeChatHistory, replaceChatHistoryEntry, migrateFailedSendWarnings, lastSessionId, getIdleChatStatus } from '../chatHelpers';
 import { detectWorkflowFollowUp } from '../../orchestration/workflowFollowUp';
 import { persistOrchestrationDiff, loadPersistedOrchestrations } from '../../orchestration/orchestrationPersistence';
 import { recoverInterruptedOrchestration } from '@/lib/workflow/recoverInterrupted.mjs';
@@ -163,7 +163,7 @@ export function useChatRuntime({
 
   function updateMessage(id: string, patch: Partial<ChatMessage>, chatId = currentChatIdRef.current) {
     const base = chatMessagesRef.current[chatId] || (chatId === currentChatIdRef.current ? messagesRef.current : []);
-    setMessagesForChat(chatId, base.map((m) => (m.id === id ? applyMessagePatch(m, patch) : m)));
+    setMessagesForChat(chatId, base.map((m) => (m.id === id ? { ...m, ...patch } : m)));
   }
 
   function removeMessage(id: string, chatId = currentChatIdRef.current) {

@@ -5,16 +5,7 @@ import * as os from 'os';
 import * as fs from 'fs/promises';
 import { existsSync } from 'fs';
 import { getToken } from 'next-auth/jwt';
-import {
-  getChat,
-  reconcileStalePendingMessagesForAgent,
-  updateChatMessage,
-  saveStreamingReply,
-  StoredMessage,
-  updateChatAgentSession,
-  isAgentSessionOwnedByOtherUser,
-  appendMessageToChat,
-} from '@/lib/chatStore';
+import { getChat, reconcileStalePendingMessagesForAgent, updateChatMessage, saveStreamingReply, StoredMessage, updateChatAgentSession, isAgentSessionOwnedByOtherUser, appendMessageToChat } from '@/lib/chatStore';
 import { addFollowup, combineFollowups, countFollowupsByChat, hasFollowups, listFollowups, removeFollowup, restoreFollowups, takeFollowups, updateFollowup, type Followup } from '@/lib/followupQueue';
 import { isAdminToken, getUserEmail, canModify, canTalkTo, getAuthToken, parseAccessEmails } from '@/lib/auth';
 import { canUseAgent, getUserRole } from '@/lib/rbac';
@@ -31,6 +22,7 @@ import { cleanupStaleSessions, getAgentProcess, getAgentProcesses, getBootPromis
 import { getAgentProcessState, isHeldStopped, settlesWithin, stopAgentRuntime as stopAgentRuntimeWith } from '@/lib/acp/processControl';
 import { applySessionModelIfRequested, normalizeSessionModels, refreshAgentModels, syncAgentModelsFromSessionResult, validateRequestedModel } from '@/lib/acp/models';
 import { isSubagentUpdate } from '@/lib/acp/subagentUpdates';
+import { finishedTurnTiming } from '@/lib/acp/turnTiming';
 import { createLogger } from '@/lib/logger';
 import { resolvePreparedPrompt } from '@/lib/acp/preparedPrompt';
 import { ChatSyncError } from '@/lib/chatSyncProtocol';
@@ -869,7 +861,7 @@ async function persistTurnSnapshot(turn: TurnState): Promise<void> {
     type: 'agent' as const,
     content,
     agentId: turn.agentId,
-    ts: turn.messageTs, ...(turn.done ? { completedAt: turn.completedAt ??= Date.now() } : {}),
+    ts: turn.messageTs, ...(turn.done ? finishedTurnTiming(turn) : {}),
     pending: !turn.done,
     statusText: turn.done ? undefined : turn.statusText,
     ptyPhase: turn.done ? undefined : turn.phase,
@@ -1054,7 +1046,7 @@ function serializeTurn(turn: TurnState | null, sinceEvent?: number) {
     prompt: turn.prompt,
     startedAt: turn.startedAt,
     fullText: turn.fullText.trim(),
-    done: turn.done, completedAt: turn.done ? (turn.completedAt ??= Date.now()) : undefined,
+    done: turn.done, ...(turn.done ? finishedTurnTiming(turn) : {}),
     phase: turn.phase,
     statusText: turn.statusText,
     error: turn.error,
