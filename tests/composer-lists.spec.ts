@@ -447,3 +447,104 @@ test('composer attachments: an attached image can be previewed before it is sent
   await expect(lightbox).toHaveCount(0);
   await expect(page.locator('.attachmentChip')).toHaveCount(2);
 });
+
+test('composer attachments: hovering an attached image shows a larger preview above it, and a tap on a phone opens the full preview', async ({ page, isMobile }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const base64 = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 400;
+    canvas.height = 300;
+    const context = canvas.getContext('2d')!;
+    context.fillStyle = '#2b6cb0';
+    context.fillRect(0, 0, 400, 300);
+    return canvas.toDataURL('image/png').split(',')[1];
+  });
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: 'canvas.png', mimeType: 'image/png', buffer: Buffer.from(base64, 'base64') },
+    { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') },
+  ]);
+  const chip = page.locator('.attachmentChip', { hasText: 'canvas.png' });
+  const button = page.getByRole('button', { name: 'Preview canvas.png' });
+  const hover = page.locator('.attachmentHoverPreview');
+  const lightbox = page.locator('.lightboxImg');
+  // The image chip shows the picture instead of a text-only tooltip; other files keep their tooltip.
+  await expect(chip).not.toHaveAttribute('title');
+  await expect(page.locator('.attachmentChip', { hasText: 'notes.txt' })).toHaveAttribute('title', /notes\.txt/);
+
+  if (isMobile) {
+    await button.tap();
+    await expect(lightbox).toBeVisible();
+    await expect(hover).toHaveCount(0);
+    return;
+  }
+
+  await page.mouse.move(1, 1);
+  await button.hover();
+  await expect(hover).toBeVisible();
+  await expect(hover.locator('img')).toHaveAttribute('src', /^data:image\/png/);
+  await expect(hover).toContainText('canvas.png');
+  // It uses the theme's panel colors, so it is framed rather than a bare image on top of the chat.
+  expect(await hover.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+  const imageSize = await hover.locator('img').evaluate((img: HTMLImageElement) => ({ width: img.getBoundingClientRect().width, loaded: img.complete && img.naturalWidth > 0 }));
+  expect(imageSize.loaded).toBe(true);
+  expect(imageSize.width).toBeGreaterThan(100);
+  // It sits above the chip, fully inside the window.
+  const chipBox = (await chip.boundingBox())!;
+  const hoverBox = (await hover.boundingBox())!;
+  const viewport = page.viewportSize()!;
+  expect(hoverBox.y + hoverBox.height).toBeLessThanOrEqual(chipBox.y);
+  expect(hoverBox.y).toBeGreaterThanOrEqual(0);
+  expect(hoverBox.x + hoverBox.width).toBeLessThanOrEqual(viewport.width);
+
+  await page.mouse.move(1, 1);
+  await expect(hover).toHaveCount(0);
+  await expect(button).not.toHaveAttribute('aria-describedby');
+
+  // Escape hides a preview shown by the mouse while focus stays in the message box, and the text is kept.
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('keep this draft');
+  await box.focus();
+  await button.hover();
+  await expect(hover).toBeVisible();
+  // Screen readers announce the name, type and size of the image with its button.
+  const describedBy = await button.getAttribute('aria-describedby');
+  expect(describedBy).toBeTruthy();
+  await expect(page.locator(`[id="${describedBy}"]`)).toHaveAttribute('role', 'tooltip');
+  await expect(button).toHaveAccessibleDescription(/canvas\.png · .+ · .+/);
+  await page.keyboard.press('Escape');
+  await expect(hover).toHaveCount(0);
+  await expect(button).not.toHaveAttribute('aria-describedby');
+  await expect(box).toBeFocused();
+  await expect(box).toHaveValue('keep this draft');
+  await page.mouse.move(1, 1);
+
+  // A click opens the full preview and hides the small one.
+  await button.click();
+  await expect(lightbox).toBeVisible();
+  await expect(hover).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(lightbox).toHaveCount(0);
+
+  // Keyboard focus shows it too, and Escape or moving focus away hides it.
+  await page.mouse.move(1, 1);
+  await page.getByRole('button', { name: 'Remove canvas.png' }).focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(button).toBeFocused();
+  await expect(hover).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(hover).toHaveCount(0);
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  await expect(button).toBeFocused();
+  await expect(hover).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(hover).toHaveCount(0);
+
+  // Removing the image while hovering it removes its preview.
+  await button.hover();
+  await expect(hover).toBeVisible();
+  await page.evaluate(() => (document.querySelector('[aria-label="Remove canvas.png"]') as HTMLButtonElement).click());
+  await expect(chip).toHaveCount(0);
+  await expect(hover).toHaveCount(0);
+});
