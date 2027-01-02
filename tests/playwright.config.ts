@@ -8,7 +8,7 @@ const mobileSpecs = [
 ];
 const typographySpecs = ['**/markdown-typography.spec.ts'];
 const readingSpecs = ['**/chat-reading-anchor.spec.ts', '**/message-window.spec.ts'];
-const persistenceSpecs = ['**/chat-persistence.spec.ts', '**/chat-outbox.spec.ts'];
+const persistenceSpecs = ['**/chat-persistence.spec.ts', '**/chat-outbox.spec.ts', '**/chat-response-compression.spec.ts'];
 const composerSpecs = ['**/composer-lists.spec.ts', '**/reply-finish-time.spec.ts'];
 
 export default defineConfig({

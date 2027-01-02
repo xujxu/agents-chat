@@ -11,6 +11,7 @@ import { getAgentById, getAllAgents, getUserChatLastUsedAgent, getUserLastUsedAg
 import { getUserRole, usableAgents } from '@/lib/rbac';
 import { createLogger } from '@/lib/logger';
 import { isAdminToken } from '@/lib/auth';
+import { compressedJson } from '@/lib/httpCompression';
 
 export const dynamic = 'force-dynamic';
 const logger = createLogger('api.chats');
@@ -129,18 +130,18 @@ export async function GET(req: NextRequest) {
       chat.gitContext = gitContextOptions.effective;
       await updateChatGitContext(userId, chatId, gitContextOptions.effective);
     }
-    return NextResponse.json({ ok: true, chat, gitContextOptions });
+    return compressedJson(req, { ok: true, chat, gitContextOptions });
   }
 
   const searchQuery = req.nextUrl.searchParams.get('search');
   if (searchQuery && searchQuery.trim()) {
     const chats = await searchChats(userId, searchQuery.trim());
-    return NextResponse.json({ ok: true, chats });
+    return compressedJson(req, { ok: true, chats });
   }
 
   const chats = await listChats(userId);
   const lastChatId = await getLastChatId(userId);
-  return NextResponse.json({ ok: true, chats, lastChatId });
+  return compressedJson(req, { ok: true, chats, lastChatId });
 }
 
 export async function POST(req: NextRequest) {
