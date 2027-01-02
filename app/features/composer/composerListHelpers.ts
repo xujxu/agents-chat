@@ -293,10 +293,31 @@ const MAX_HANGING_INDENT_SHARE = 0.4;
 
 const hangingIndents = new WeakMap<HTMLTextAreaElement, { prefix: string; font: string; room: number; indent: string }>();
 let measureContext: CanvasRenderingContext2D | null = null;
+let textareaEachLine: boolean | undefined;
+
+/**
+ * Whether textareas honour `text-indent: each-line`. Chromium ignores it in a textarea (not in a div),
+ * so a hanging indent there also pushes every line typed after Enter to the right.
+ */
+function textareaHonoursEachLine(): boolean {
+  if (textareaEachLine !== undefined) return textareaEachLine;
+  const probe = document.createElement('textarea');
+  probe.value = 'a\nb';
+  Object.assign(probe.style, {
+    position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', width: '40px', height: '40px',
+    padding: '0', border: '0', whiteSpace: 'pre', overflow: 'hidden', font: '10px monospace', textIndent: '100px hanging each-line',
+  });
+  document.body.append(probe);
+  // The second line starts after Enter; it is only pushed out past 100px when each-line is ignored.
+  textareaEachLine = probe.scrollWidth < 100;
+  probe.remove();
+  return textareaEachLine;
+}
 
 /** Indents the wrapped lines of the composer so a long list item's text stays to the right of its marker. */
 export function applyListHangingIndent(el: HTMLTextAreaElement) {
-  const prefix = listHangingPrefix(el.value);
+  // Without each-line, a hanging indent is only right while there is a single line: it moves every line but the first.
+  const prefix = !el.value.includes('\n') || textareaHonoursEachLine() ? listHangingPrefix(el.value) : '';
   const cached = hangingIndents.get(el);
   if (!prefix) {
     if (cached?.indent) el.style.textIndent = '';

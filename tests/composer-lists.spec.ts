@@ -380,7 +380,7 @@ test('composer lists: a deeply indented list leaves most of the width for wrappe
   const box = page.locator('textarea.composerTextarea');
   await box.click();
   const paragraph = 'This paragraph explains why the eventstream flow needs the check and should stay readable. '.repeat(4).trim();
-  await pasteText(box, `${'\t'.repeat(12)}- deep item\n${paragraph}`);
+  await pasteText(box, `${'\t'.repeat(12)}- ${paragraph}`);
   await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
   const wide = await box.evaluate(measureWrappedItem, 'This paragraph');
   expect(wide.indent).toBeLessThanOrEqual(wide.room * 0.4 + 0.5);
@@ -394,6 +394,52 @@ test('composer lists: a deeply indented list leaves most of the width for wrappe
   }).toBe(true);
   const scroll = await box.evaluate((el: HTMLTextAreaElement) => el.scrollWidth - el.clientWidth);
   expect(scroll).toBeLessThanOrEqual(1);
+});
+
+/**
+ * How far the composer's hanging indent pushes lines that start after Enter, measured in the real textarea:
+ * with wrapping off, only those lines and the first line remain, and the first line is never indented.
+ */
+function shiftAfterEnter(el: HTMLTextAreaElement) {
+  const { whiteSpace, textIndent } = el.style;
+  el.style.whiteSpace = 'pre';
+  const indented = el.scrollWidth;
+  el.style.textIndent = '0px';
+  const plain = el.scrollWidth;
+  Object.assign(el.style, { whiteSpace, textIndent });
+  return indented - plain;
+}
+
+test('composer lists: items typed after Enter stay at the list indent, whether the list starts the message or follows a sentence', async ({ page, browserName }) => {
+  await installMobileChatFixture(page);
+  await loginMobileFixture(page);
+  const box = page.locator('textarea.composerTextarea');
+  const long = 'when the first line is a bullet and Enter is pressed at its end the next item must not look like a sub-bullet. '.repeat(2).trim();
+
+  // A list on the first line: Enter continues it at the same indent.
+  await box.click();
+  await box.pressSequentially('1. dsddsd');
+  await box.press('Enter');
+  await pasteText(box, long);
+  await expect(box).toHaveValue(`    1. dsddsd\n    2. ${long}`);
+  // A list after a sentence: Shift+Enter, then "1 " starts it at the normal list indent.
+  await box.press('Enter');
+  await box.press('Enter');
+  await box.pressSequentially('A few bugs in input box bullet format:');
+  await box.press('Shift+Enter');
+  await box.pressSequentially('1. ');
+  await pasteText(box, long);
+  await expect(box).toHaveValue(`    1. dsddsd\n    2. ${long}\n\nA few bugs in input box bullet format:\n    1. ${long}`);
+
+  expect(await box.evaluate(shiftAfterEnter)).toBeLessThan(1);
+  // Safari lays a hanging indent out per line, so wrapped lines keep it; Chromium textareas cannot, so they drop it.
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent))
+    .toMatch(browserName === 'webkit' ? /hanging each-line$/ : /^$/);
+
+  // A single long item still gets the indent everywhere: there are no lines after Enter for it to push.
+  await box.fill('');
+  await pasteText(box, `    1. ${long}`);
+  await expect.poll(() => box.evaluate((el: HTMLTextAreaElement) => el.style.textIndent)).toMatch(/hanging each-line$/);
 });
 
 test('composer attachments: an attached image can be previewed before it is sent, by click, tap or keyboard', async ({ page }) => {
