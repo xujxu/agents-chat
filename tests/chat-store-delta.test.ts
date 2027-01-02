@@ -21,6 +21,7 @@ async function main() {
       { ...chat, messages: [{ ...user, type: ['user'] }] },
       { ...chat, messages: [{ ...user, content: null }] },
       { ...chat, messages: [{ ...user, attachments: [{}] }] },
+      { ...chat, messages: [{ ...user, completedAt: '5' }] },
       { ...chat, removedMessageIds: [null] },
     ]) assert.equal(isStoredChatDelta(invalid), false);
     await saveChat('owner', chat);

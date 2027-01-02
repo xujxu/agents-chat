@@ -48,14 +48,22 @@ async function main() {
     const streamingVersion = shown!.version!;
 
     // The finished reply is written once, above every draft version, and the draft is dropped.
-    await store.updateChatMessage('u1', 'chat', { ...snapshot, content: 'Hello world', pending: false, statusText: undefined, userRequest: undefined });
+    await store.updateChatMessage('u1', 'chat', { ...snapshot, content: 'Hello world', pending: false, statusText: undefined, userRequest: undefined, completedAt: 9_000 });
     shown = await a1('chat');
     assert.equal(shown?.content, 'Hello world');
     assert.equal(shown?.pending, false);
     assert.equal(shown?.round, 3);
+    assert.equal(shown?.completedAt, 9_000, 'the finish time is stored with the reply');
+    assert.equal(shown?.ts, 2, 'the start time stays the sort key');
     assert.ok(shown!.version! > streamingVersion);
     assert.equal(draftCount(), 0);
     assert.equal(JSON.parse(rawMessages('chat')).find((m: { id: string }) => m.id === 'a1').content, 'Hello world');
+    commitChatOperation('u1', {
+      operationId: 'client-meta-after-finish',
+      chat: { id: 'chat', name: 'Chat', ts: 1, agentSessions: {}, messages: [{ ...shown!, completedAt: 1 }] },
+      expectedVersions: {},
+    });
+    assert.equal((await a1('chat'))?.completedAt, 9_000, 'a browser save cannot change the server\'s finish time');
 
     // A reply left streaming by a restart is interrupted from its draft and does not come back.
     await store.saveStreamingReply('u1', 'chat', { ...snapshot, id: 'a2', ts: 3, content: 'Partial' });

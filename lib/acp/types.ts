@@ -65,6 +65,11 @@ export type TurnState = {
   startedAt: number;
   /** Sort timestamp for the persisted agent message, taken from the client clock so it orders after the user's prompt. */
   messageTs: number;
+  /**
+   * When the turn finished; persisted as the reply's `completedAt`. Snapshots omit the key until then,
+   * since updateChatMessage spreads the message and an explicit undefined would erase a saved value.
+   */
+  completedAt?: number;
   fullText: string;
   done: boolean;
   phase: TurnPhase;

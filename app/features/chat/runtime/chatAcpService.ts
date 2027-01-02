@@ -264,7 +264,7 @@ export function createAcpHandlers(ctx: AcpServiceContext) {
     current.currentText = takeFileComments((saved.content || '').trim(), current.agentId);
     const patch: Partial<ChatMessage> = {
       content: current.currentText, pending: false, userRequest: undefined,
-      version: saved.version, serverManaged: saved.serverManaged, cutOff: saved.cutOff,
+      version: saved.version, serverManaged: saved.serverManaged, cutOff: saved.cutOff, completedAt: saved.completedAt,
     };
     if (saved.parts?.length) patch.parts = saved.parts;
     ctx.updateMessage(current.pendingId, patch, chatId);
@@ -324,7 +324,7 @@ export function createAcpHandlers(ctx: AcpServiceContext) {
       }
 
       const turn = result?.activeTurn as {
-        id?: string; messageId?: string; fullText?: string; done?: boolean; phase?: string; statusText?: string; error?: string;
+        id?: string; messageId?: string; fullText?: string; done?: boolean; completedAt?: number; phase?: string; statusText?: string; error?: string;
         userRequest?: AgentUserRequest;
         events?: TurnEvent[]; eventsFrom?: number; totalEvents?: number;
       } | null;
@@ -355,6 +355,8 @@ export function createAcpHandlers(ctx: AcpServiceContext) {
           const finalContent = current.currentText || (turn.error ? `⚠️ ${turn.error}` : '');
           ctx.updateMessage(current.pendingId, {
             content: finalContent, pending: false,
+            // The server's time, not the poll's: a throttled tab can see the finished turn late.
+            ...(typeof turn.completedAt === 'number' ? { completedAt: turn.completedAt } : {}),
             parts: parts.length ? parts : undefined,
             userRequest: undefined,
           }, effectiveChatId);

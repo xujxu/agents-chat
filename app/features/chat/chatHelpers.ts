@@ -63,6 +63,46 @@ export function formatMessageDateTitle(ts: number) {
   }).format(new Date(ts));
 }
 
+/** "45 min", "2 h 15 min", "3 h"; empty under a minute, where the finish time alone says enough. */
+export function formatReplyDuration(ms: number) {
+  const minutes = Math.floor(ms / 60_000);
+  if (!Number.isFinite(ms) || minutes < 1) return '';
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (!hours) return `${minutes} min`;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+/**
+ * Header time for a message. A finished agent reply shows when it finished (and how long it took),
+ * so a reply that ran for hours says when it was produced; a running reply shows when it started.
+ */
+export function getMessageTimeDisplay(message: Pick<ChatMessage, 'type' | 'ts' | 'completedAt' | 'pending'>, now: number = Date.now()) {
+  const started = formatMessageDateTitle(message.ts);
+  if (message.type !== 'agent') return { text: formatMessageTime(message.ts, now), title: started };
+  if (message.pending) return { text: `Started ${formatMessageTime(message.ts, now)}`, title: `Started ${started}` };
+  if (!message.completedAt) return { text: formatMessageTime(message.ts, now), title: started };
+  const took = formatReplyDuration(message.completedAt - message.ts);
+  return {
+    text: `Finished ${formatMessageTime(message.completedAt, now)}${took ? ` · took ${took}` : ''}`,
+    title: [`Started ${started}`, `Finished ${formatMessageDateTitle(message.completedAt)}`, ...(took ? [`Took ${took}`] : [])].join('\n'),
+  };
+}
+
+/**
+ * Applies `patch` to `message`, recording when an agent reply finishes. The server's own finish time
+ * wins when the patch carries one (even `undefined`, for replies whose finish time is unknown), and a
+ * reply cut off by a restart never gets one, since it did not finish at that moment.
+ */
+export function applyMessagePatch(message: ChatMessage, patch: Partial<ChatMessage>, now: number = Date.now()): ChatMessage {
+  const next = { ...message, ...patch };
+  if (message.type === 'agent' && message.pending && patch.pending === false
+    && !('completedAt' in patch) && !message.completedAt && !next.cutOff) {
+    next.completedAt = now;
+  }
+  return next;
+}
+
 export function getMentionedAgentIds(text: string, agents: Agent[]) {
   const matches = [...text.matchAll(/@(\S+)/g)];
   const seen = new Set<string>();

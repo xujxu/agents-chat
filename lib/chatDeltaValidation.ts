@@ -15,6 +15,8 @@ function isMessage(value: unknown): value is StoredMessage {
     if (value[key] !== undefined && typeof value[key] !== 'boolean') return false;
   }
   if (value.round !== undefined && (typeof value.round !== 'number' || !Number.isFinite(value.round))) return false;
+  if (value.completedAt !== undefined
+    && (typeof value.completedAt !== 'number' || !Number.isFinite(value.completedAt))) return false;
   if (value.sendStatus !== undefined && value.sendStatus !== 'failed' && value.sendStatus !== 'pending') return false;
   if (value.parts !== undefined && !Array.isArray(value.parts)) return false;
   if (value.resendAgentIds !== undefined
