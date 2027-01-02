@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type FocusEvent, type PointerEvent } from 'react';
+import { useEffect, useId, useState, type FocusEvent, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ChatAttachment } from '../attachmentTypes';
 import { getAttachmentIconLabel, getAttachmentTypeLabel, formatBytes } from '../attachmentHelpers';
@@ -32,15 +32,21 @@ export function AttachmentList({
   onPreview,
 }: AttachmentListProps) {
   const [hoverPreview, setHoverPreview] = useState<HoverPreview | null>(null);
+  const hoverPreviewId = useId();
+  const hoverPreviewShown = hoverPreview !== null && hoverPreview.maxHeight > 48;
 
   useEffect(() => {
     if (!hoverPreview) return;
     const hide = () => setHoverPreview(null);
+    // Hovering doesn't move focus to the chip, so Escape is handled wherever focus is.
+    const hideOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') hide(); };
     window.addEventListener('scroll', hide, true);
     window.addEventListener('resize', hide);
+    window.addEventListener('keydown', hideOnEscape);
     return () => {
       window.removeEventListener('scroll', hide, true);
       window.removeEventListener('resize', hide);
+      window.removeEventListener('keydown', hideOnEscape);
     };
   }, [hoverPreview]);
 
@@ -84,12 +90,12 @@ export function AttachmentList({
               type="button"
               className="attachmentPreviewButton"
               aria-label={`Preview ${attachment.name}`}
+              aria-describedby={hoverPreviewShown && hoverPreview.attachment.id === attachment.id ? hoverPreviewId : undefined}
               onClick={() => { hideHoverPreview(); onPreview?.(attachment.dataUrl); }}
               onPointerEnter={onPointerEnter(attachment)}
               onPointerLeave={hideHoverPreview}
               onFocus={onFocus(attachment)}
               onBlur={hideHoverPreview}
-              onKeyDown={(event) => { if (event.key === 'Escape') hideHoverPreview(); }}
             >
               <img src={attachment.dataUrl} alt="" className="attachmentThumb" />
               <span className="attachmentMeta">
@@ -140,13 +146,15 @@ export function AttachmentList({
           ) : null}
         </div>
       ))}
-      {hoverPreview && hoverPreview.maxHeight > 48 ? createPortal(
+      {hoverPreviewShown ? createPortal(
         <div
+          id={hoverPreviewId}
           className="attachmentHoverPreview"
           role="tooltip"
           style={{ left: hoverPreview.left, bottom: hoverPreview.bottom, maxWidth: Math.min(560, hoverPreview.maxWidth), maxHeight: hoverPreview.maxHeight }}
         >
-          <img src={hoverPreview.attachment.dataUrl} alt={hoverPreview.attachment.name} className="attachmentHoverPreviewImage" />
+          {/* The caption names the image, so the picture itself is left out of the description. */}
+          <img src={hoverPreview.attachment.dataUrl} alt="" className="attachmentHoverPreviewImage" />
           <span className="attachmentHoverPreviewCaption">
             {hoverPreview.attachment.name} · {getAttachmentTypeLabel(hoverPreview.attachment)} · {formatBytes(hoverPreview.attachment.size)}
           </span>

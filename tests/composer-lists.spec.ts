@@ -499,6 +499,25 @@ test('composer attachments: hovering an attached image shows a larger preview ab
 
   await page.mouse.move(1, 1);
   await expect(hover).toHaveCount(0);
+  await expect(button).not.toHaveAttribute('aria-describedby');
+
+  // Escape hides a preview shown by the mouse while focus stays in the message box, and the text is kept.
+  const box = page.locator('textarea.composerTextarea');
+  await box.fill('keep this draft');
+  await box.focus();
+  await button.hover();
+  await expect(hover).toBeVisible();
+  // Screen readers announce the name, type and size of the image with its button.
+  const describedBy = await button.getAttribute('aria-describedby');
+  expect(describedBy).toBeTruthy();
+  await expect(page.locator(`[id="${describedBy}"]`)).toHaveAttribute('role', 'tooltip');
+  await expect(button).toHaveAccessibleDescription(/canvas\.png · .+ · .+/);
+  await page.keyboard.press('Escape');
+  await expect(hover).toHaveCount(0);
+  await expect(button).not.toHaveAttribute('aria-describedby');
+  await expect(box).toBeFocused();
+  await expect(box).toHaveValue('keep this draft');
+  await page.mouse.move(1, 1);
 
   // A click opens the full preview and hides the small one.
   await button.click();
